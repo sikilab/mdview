@@ -75,7 +75,8 @@ images/
 ### 🔧 开发
 
 ```bash
-npm install
+npm ci --ignore-scripts
+npm run bundle
 npm run compile
 npm run watch
 ```
@@ -163,7 +164,8 @@ images/
 ### 🔧 Development
 
 ```bash
-npm install
+npm ci --ignore-scripts
+npm run bundle
 npm run compile
 npm run watch
 ```
@@ -173,6 +175,12 @@ Press `F5` in VS Code to launch an Extension Development Host for testing.
 ### Related Projects
 
 - [DemoView](https://demo.sikilab.com/sdc): A tool for Markdown document preview, sharing, and business demos, with CLI workflow support. To learn more or request access, contact <mdview@sikilab.net>.
+
+## Contributors / 贡献者
+
+感谢 [@fengweiyu](https://github.com/fengweiyu) 的 [PR #1](https://github.com/sikilab/mdview/pull/1)，包含 Mermaid 兼容、图表查看器及图片解析改进。原始提交记录已保留。
+
+Thanks to [@fengweiyu](https://github.com/fengweiyu) for [PR #1](https://github.com/sikilab/mdview/pull/1), including Mermaid compatibility, diagram viewer and image-resolution improvements. The original commit history is preserved.
 
 ## License
 

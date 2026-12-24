@@ -1,75 +1,33 @@
 # 更新日志 / Change Log
 
-## 0.0.18 本地验收版本 / Local acceptance build (not released)
-
-- 长行异常 Markdown 解析改为有界扫描，超长行安全显示为原文 / Bounded inline parsing; extremely long lines safely fall back to escaped text.
-- 预览和异步编辑绑定当前面板、文档版本、光标及渲染上下文 / Bind preview actions and asynchronous edits to the current panel, document version, selection and render context.
-- 插图后定位到本次插入的第一张实际图片，而非文档末尾图片 / Reveal the actual first newly inserted image, not the last image in the document.
-- 本地图片路径按文件名编码，支持空格、中文、括号、百分号等；拒绝符号链接目的地 / Encode local image paths; reject symlink destinations.
-- 更新开发/测试依赖，并将安全、模拟宿主和 Chromium 回归纳入 npm test / Refresh development dependencies and integrate security, mocked host and Chromium regression suites.
-
-## 0.0.17 local acceptance test (not released)
-
-- Reverse click-to-source navigation for preview paragraphs, headings, list items, quotes and exact table rows.
-- Preserve preview scroll and focus; move the editor cursor only for explicit clicks. Text selection, links, image resizing/viewers and Mermaid controls remain independent.
-- Works with automatic scroll sync disabled. Browser and mocked host regression tests cover navigation, interaction exclusions and no feedback.
-
-## 0.0.16 local acceptance test (not released)
-
-- Persistent, theme-aware preview highlighting for the actual cursor's paragraph, heading, list item, table row, or code/diagram block.
-- Highlight survives preview refresh, clears on blank source lines, and remains independent of the scroll-sync checkbox. No Markdown edits or layout changes.
-- Browser and mock-host regression checks for cursor highlight, exact row targeting, theme changes and disabled scroll sync.
-
-## 0.0.15 local acceptance test (not released)
-
-- Reveal the actual editor selection in the preview, without jumping when already visible.
-- Source-line anchors for table rows, lists, quotes and fenced code/Mermaid ranges.
-- Continuous throttled bidirectional scroll synchronization with explicit gesture ownership and shorter feedback locks; correct anchor after asynchronous layout changes.
-- Regression tests for cursor positioning, scrolling direction, layout shifts and sync toggle.
-
-## 0.0.14 local acceptance test (not released)
-
-- Direct HTTPS image insertion, no mandatory preview step.
-- Proportional image resize handle, double-click reset, preserved click-to-enlarge.
-- Persist display width as a validated `{width=320}` Markdown extension. Each image maps to its exact source range; stale IDs cannot edit another document.
-
-## 0.0.13 local acceptance test (not released)
-
-- Seven safe text colors (red, orange, yellow, green, blue, purple, gray) with light/dark contrast.
-- Unified color menu, switching and restoring default color; preserves legacy red tags.
-- No arbitrary CSS or new dependencies.
-
-## 0.0.12 local acceptance test (not released)
-
-- Support for `<red>…</red>`, strike, and selection formatting buttons.
-- Native macOS PNG/TIFF clipboard handling, shared Windows clipboard flow.
-- Unified local/clipboard/network image menu with explicit HTTPS preview.
-- Matched dark/light Mermaid palettes, live theme changes, compact ELK layout and legible edge labels.
-- Maintains PR #1 security restrictions and contributor history. Desktop clipboard remains to be verified on actual OS.
-
-## PR #1 security test (not released)
-
-- Retains the original fengweiyu commit and Mermaid 10.9.8 compatibility target.
-- Rebuilds Mermaid's ES module graph with audited DOMPurify and KaTeX; keeps JS-only loading.
-- Escapes raw Markdown HTML, restricts image paths and link schemes, applies a Webview CSP and validates host messages.
-- Restricts custom Mermaid initialization/configuration directives and arbitrary HTML. This test build is not a release.
-
-
 MD View 的所有重要变更都会记录在此文件中。
-
 All notable changes to MD View are documented in this file.
 
-## [Unreleased]
+## [0.0.18] - 2026-12-24
 
 ### 中文
 
-- 暂无。
+感谢 [@fengweiyu](https://github.com/fengweiyu) 提交的 [PR #1](https://github.com/sikilab/mdview/pull/1)，本版本保留其原始提交及 Mermaid、查看器和图片解析等贡献，并在此基础上进行安全整改和功能增强。
+
+- **双向定位**：编辑器光标与预览精准同步；段落、表格行、列表、标题和代码块对应高亮。单击预览反向定位源文档；关掉滚动同步仍可使用高亮和点击定位。
+- **文字格式**：新增加粗、斜体、删除线、七种文字颜色、高亮、链接及恢复颜色工具栏。
+- **图片管理**：本地图片多选、macOS PNG/TIFF 和 Windows PNG 剪贴板、HTTPS 图片直接插入。支持预览内等比例拖拽缩放、双击复原及尺寸写回 Markdown；精确定位新插入的图片，修复特殊文件名路径编码。
+- **Mermaid**：流程图、时序图，深浅主题，ELK 布局及图表/源码切换；放大、拖动和缩放查看器。沿用 PR #1 的 Mermaid 10.9.8 兼容性方案。
+- **安全及稳定性**：原始 HTML 转义、链接协议及本地资源路径限制、CSP 和 SVG 清洗；校验预览消息、文档版本及选择范围，避免跨文档误操作；长异常行安全显示原文。
+- **回归验证**：生产与完整项目依赖的已知漏洞扫描为 0；安全单测、模拟扩展宿主及 Chromium 回归通过，维护者已完成 Mac 验收。尚未对 Windows 及旧版 VS Code 宿主完成真机复测。
 
 ### English
 
-- No unreleased changes.
+Thanks to [@fengweiyu](https://github.com/fengweiyu) for [PR #1](https://github.com/sikilab/mdview/pull/1). This release preserves the original contribution and builds on its Mermaid, viewer and image-resolution improvements with security fixes and new functionality.
 
-## [0.0.11] - 2026-12-18
+- **Two-way navigation:** accurate editor-to-preview synchronization, persistent highlights for paragraphs, table rows, lists, headings and code blocks, and click-to-source navigation even with scroll sync disabled.
+- **Text formatting:** toolbar for bold, italic, strikethrough, seven text colors, highlight, links and color reset.
+- **Images:** multi-select local files, macOS PNG/TIFF and Windows PNG clipboard support, direct HTTPS image insertion, proportional preview resizing, double-click reset and saved Markdown widths. Correctly reveal the inserted image and encode special filenames.
+- **Mermaid:** flowcharts and sequence diagrams with light/dark themes, ELK layout, diagram/source switch and a resizable pan/zoom viewer. Retains the Mermaid 10.9.8 compatibility approach from PR #1.
+- **Security and stability:** escaped raw HTML, restricted URL schemes and local paths, CSP and sanitized SVG; versioned preview messages and validated edit targets prevent stale cross-document edits. Pathological long lines safely fall back to escaped text.
+- **Verification:** zero known vulnerabilities in project dependency audits; security unit tests, mocked extension host and Chromium regressions passed, followed by maintainer Mac acceptance. Real Windows and legacy VS Code host regression testing remains outstanding.
+
+## [0.0.11] - 2026-12-18 (PR #1 contribution notes / 贡献记录，纳入 0.0.18)
 
 ### 中文
 
