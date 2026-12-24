@@ -63,6 +63,11 @@ const server=http.createServer((req,res)=>{
     await page.route('https://example.com/direct.png', route=>{networkDialogRequests++;return route.fulfill({status:200,contentType:'image/png',body:png});});
     const url='http://127.0.0.1:'+server.address().port;
     await page.goto(url);
+    const post = async m=>page.evaluate(data=>{
+      if(data.command==='updatePreviewContent' && !data.context) data.context=crypto.randomUUID().replace(/-/g,'');
+      else if(!data.context) data.context=previewContext;
+      window.postMessage(data,'*');
+    },m);
     await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===2,{},{timeout:30000});
     assert.equal(await page.evaluate(()=>window.pwned),undefined);
     assert.equal(await page.locator('#preview a').count(),1);
@@ -168,7 +173,7 @@ const server=http.createServer((req,res)=>{
     const lines=markdown.split('\n');
     lines[oldTarget.line]=lines[oldTarget.line].slice(0,oldTarget.start)+resizeImageMarkup(oldTarget.source,resize.width)+lines[oldTarget.line].slice(oldTarget.start+oldTarget.source.length);
     const updated=parseMarkdown(lines.join('\n'),document,testWebview);
-    await page.evaluate(data=>window.postMessage(data,'*'),{command:'updatePreviewContent',html:updated.html,toc:updated.toc});
+    await post({command:'updatePreviewContent',html:updated.html,toc:updated.toc});
     await page.waitForFunction(oldId=>document.querySelector('#preview img[alt="first"]').dataset.imageId!==oldId,imageId);
     assert.equal(Math.round((await first.boundingBox()).width),160);
     assert.equal(Math.round((await first.boundingBox()).height),160);
@@ -210,7 +215,7 @@ const server=http.createServer((req,res)=>{
     await page.setViewportSize({width:900,height:700});
     await page.waitForTimeout(100);
     await page.locator('#mermaidClose').click();
-    await page.evaluate(()=>window.postMessage({command:'updatePreviewContent', html:'<p data-line="0"><strong>updated</strong></p>', toc:[{level:1,text:'Updated',line:0}]},'*'));
+    await post({command:'updatePreviewContent', html:'<p data-line="0"><strong>updated</strong></p>', toc:[{level:1,text:'Updated',line:0}]});
     await page.locator('#preview strong').filter({hasText:'updated'}).waitFor();
     assert.equal(await page.locator('#preview strong').innerText(),'updated');
     await page.locator('.toc-text').click();
@@ -226,7 +231,6 @@ const server=http.createServer((req,res)=>{
     const heading=scrollLines.indexOf('### 3.4 Return flow');
     const list=scrollLines.indexOf('- List item 18');
     const block=scrollLines.indexOf('```mermaid');
-    const post=async m=>page.evaluate(data=>window.postMessage(data,'*'),m);
     const seen=async (line, selector='')=>page.waitForFunction(({line,selector})=>{
         const el=document.querySelector('#preview '+selector+'[data-line="'+line+'"]');
         if(!el) return false;
@@ -364,6 +368,48 @@ const server=http.createServer((req,res)=>{
     console.log('PASS: reverse click navigation, precise row/paragraph, text selection and interactive exclusions');
     console.log('PASS: persistent cursor highlight, exact table row, dark/light, refresh, scroll-disabled mode');
     console.log('PASS: cursor/table/list anchors, code range, continuous scrolling, ownership, no echo, sync toggle');
+    // Additional release-audit cases beyond the normal regression suite.
+    const attackFixture=[
+      '# Escaping <img src=x onerror="window.auditMarker=1"> </script>',
+      '<svg onload="window.auditMarker=2"></svg> <iframe src="https://example.com"></iframe>',
+      '[bad](javascript:alert(1)) [cmd](command:workbench.action.reloadWindow)',
+      '![http](http://example.com/p.png) ![remote](https://example.com/example.png){width=100}',
+      '![second](https://example.com/example.png){width=100}',
+      '![third](https://example.com/example.png){width=100}',
+      '',
+      '```mermaid','---','config:','  securityLevel: loose','---','flowchart TD','A-->B','```',
+      '```mermaid','%%{init: {"securityLevel":"loose"}}%%','flowchart TD','A-->B','```',
+      '```mermaid','flowchart TD',' A["<img src=x onerror=window.auditMarker=3>"] --> B[Safe]',' click B "javascript:alert(1)"','```',
+      '```','</code></pre><script>window.auditMarker=4</script>','```'
+    ].join('\n');
+    const hostile=parseMarkdown(attackFixture,document,testWebview);
+    await post({command:'updatePreviewContent',html:hostile.html,toc:hostile.toc});
+    await page.waitForFunction(()=>document.querySelectorAll('.mermaid-block').length===3 && document.querySelectorAll('.mermaid-block:not(.mermaid-block-loading)').length===3);
+    assert.equal(await page.evaluate(()=>window.auditMarker),undefined);
+    assert.equal(await page.locator('#preview iframe, #preview script, #preview [onerror], #preview [onload], #preview a[href^="command:"], #preview a[href^="javascript:"]').count(),0);
+    assert.equal(await page.locator('#preview img[src^="http:"]').count(),0);
+    assert.equal(await page.locator('.mermaid-block-error').count()>=2,true);
+    console.log('PASS additional hostile markdown, disallowed protocols, unsafe Mermaid config, SVG/HTML/event markup');
+    // Observe which image is selected by the real post-insertion handler.
+    await page.evaluate(()=>{window.auditScrolled=[];const original=Element.prototype.scrollIntoView;Element.prototype.scrollIntoView=function(...a){ if(this.tagName==='IMG')window.auditScrolled.push(this.alt);return original.apply(this,a); };});
+    const expectedId=await page.locator('#preview img[alt="remote"]').getAttribute('data-image-id');
+    await post({command:'scrollToInsertedImage',line:3,imageId:expectedId});
+    await page.waitForFunction(()=>window.auditScrolled.length>0);
+    const chosen=await page.evaluate(()=>window.auditScrolled.at(-1));
+    assert.equal(chosen,'remote','must scroll to exact inserted image, not the later image');
+    const prior=await page.evaluate(()=>window.auditScrolled.length);
+    await post({command:'scrollToInsertedImage',line:3,imageId:'a'.repeat(24),context:'f'.repeat(32)});
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(()=>window.auditScrolled.length),prior,'stale insert navigation must not affect current preview');
+    // Network dialog belongs to the render that launched it.
+    await page.locator('#imageMenu summary').click();
+    await page.locator('#insertNetworkImageBtn').click();
+    await page.locator('#networkImageUrl').fill('https://example.com/direct.png');
+    const countBefore=await page.evaluate(()=>window.messages.filter(m=>m.command==='insertNetworkImage').length);
+    await post({command:'updatePreviewContent',html:hostile.html,toc:hostile.toc});
+    await page.locator('#networkImageDialog').waitFor({state:'hidden'});
+    assert.equal(await page.evaluate(()=>window.messages.filter(m=>m.command==='insertNetworkImage').length),countBefore);
+    console.log('PASS exact image navigation, stale context rejection, dialog invalidation');
     assert.deepEqual(errors,[]);
     console.log('PASS: Chromium real DOM, strict Mermaid flowchart + sequence diagram, blocked directive, injection, TOC, toolbar, viewer resize and zoom');
   } catch(e) {console.error(e); if(browser){ const pages=browser.contexts().flatMap(c=>c.pages()); if(pages[0])console.log(await pages[0].locator('#preview').innerText().catch(()=>''));}process.exitCode=1;}

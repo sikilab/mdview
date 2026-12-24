@@ -2,7 +2,7 @@
 	"name": "md-view",
 	"displayName": "MD View",
 	"description": "Markdown 预览插件，支持目录导航、Mermaid 和图片管理 / Markdown preview with TOC navigation, Mermaid, and image management",
-	"version": "0.0.17",
+	"version": "0.0.18",
 	"publisher": "sikilab",
 	"icon": "icon.png",
 	"repository": {
@@ -77,21 +77,20 @@
 		"watch": "tsc -watch -p ./",
 		"pretest": "npm run compile && npm run lint",
 		"lint": "eslint src",
-		"test": "vscode-test",
+		"test": "npm run test:security && npm run test:host && npm run test:browser",
 		"bundle": "node scripts/bundle-mermaid.js",
 		"test:security": "node --test tests/security.test.cjs",
-		"test:browser": "node tests/browser.cjs"
+		"test:browser": "node tests/browser.cjs",
+		"test:host": "node tests/scroll-host.cjs && node tests/audit-host.cjs && node tests/audit-file.cjs"
 	},
 	"devDependencies": {
-		"@types/mocha": "^10.0.10",
 		"@types/node": "22.x",
 		"@types/vscode": "^1.70.0",
-		"@vscode/test-cli": "^0.0.12",
-		"@vscode/test-electron": "^2.5.2",
 		"esbuild": "0.28.2",
 		"eslint": "^9.39.2",
 		"typescript": "^5.9.3",
-		"typescript-eslint": "^8.52.0"
+		"typescript-eslint": "8.77.0",
+		"playwright": "1.62.1"
 	},
 	"dependencies": {
 		"dompurify": "3.5.2",

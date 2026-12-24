@@ -53,51 +53,146 @@ export function validImageWidth(value: unknown): value is number {
 
 export type ImageLocation = (source: string, start: number) => string | undefined;
 
+// Keep pathological input out of the extension-host's expensive inline parser.
+// Very long physical lines are retained verbatim as escaped text, not truncated.
+export const MAX_INLINE_LENGTH = 16384;
+
+function makeNextFinder(text: string) {
+    const cache = new Map<string, { from: number; at: number }>();
+    return (needle: string, from: number): number => {
+        const prev = cache.get(needle);
+        if (prev && from >= prev.from && (prev.at < 0 || from <= prev.at)) return prev.at;
+        const at = text.indexOf(needle, from);
+        cache.set(needle, { from, at });
+        return at;
+    };
+}
+
+interface LinkToken { end: number; label: string; ref: string; image: boolean; width?: number; baseEnd: number; }
+
+// A deterministic destination reader: no nested, overlapping whitespace wildcards.
+function makeLinkReader(text: string, next = makeNextFinder(text)) {
+    const destinations = new Map<number, { ref: string; baseEnd: number } | null>();
+    const skipSpace = (i: number) => {
+        while (i < text.length && /\s/.test(text[i])) i++;
+        return i;
+    };
+    function destination(close: number): { ref: string; baseEnd: number } | null {
+        if (destinations.has(close)) return destinations.get(close)!;
+        let value: { ref: string; baseEnd: number } | null = null;
+        if (text[close + 1] === '(') {
+            const start = skipSpace(close + 2);
+            if (text[start] === '<') {
+                const end = next('>', start + 1);
+                if (end >= 0) {
+                    let after = skipSpace(end + 1);
+                    if (after > end + 1 && (text[after] === '"' || text[after] === "'")) {
+                        const titleEnd = next(text[after], after + 1);
+                        after = titleEnd < 0 ? text.length : skipSpace(titleEnd + 1);
+                    }
+                    if (text[after] === ')') value = { ref: text.slice(start + 1, end), baseEnd: after + 1 };
+                }
+            } else {
+                const end = next(')', start);
+                if (end >= 0) {
+                    let ref = text.slice(start, end).trim();
+                    // Preserve the existing optional quoted title on raw destinations.
+                    const quote = ref.at(-1);
+                    if (quote === '"' || quote === "'") {
+                        const opening = ref.lastIndexOf(quote, ref.length - 2);
+                        if (opening > 0 && /\s/.test(ref[opening - 1])) ref = ref.slice(0, opening).trimEnd();
+                    }
+                    value = { ref, baseEnd: end + 1 };
+                }
+            }
+        }
+        destinations.set(close, value);
+        return value;
+    }
+    return (start: number): LinkToken | undefined => {
+        const image = text.startsWith('![', start);
+        if (!image && text[start] !== '[') return undefined;
+        const labelStart = start + (image ? 2 : 1);
+        const close = next(']', labelStart);
+        if (close === -1) return undefined;
+        const dest = destination(close);
+        if (!dest) return undefined;
+        const suffix = /^\{width=(\d{1,4})\}/.exec(text.slice(dest.baseEnd, dest.baseEnd + 13));
+        return { ...dest, image, label: text.slice(labelStart, close),
+            end: dest.baseEnd + (suffix?.[0].length ?? 0), width: suffix ? Number(suffix[1]) : undefined };
+    };
+}
+
 export function resizeImageMarkup(source: string, width: number | null): string | undefined {
-    // Only change a recognized image token; never accept arbitrary replacement text.
-    if (width !== null && !validImageWidth(width)) return undefined;
-    if (!/^!\[[^\]\r\n]*\]\(\s*(?:<[^>\r\n]*>|[^)\r\n]*?)(?:\s+(?:"[^"\r\n]*"|'[^'\r\n]*'))?\s*\)(?:\{width=\d{1,4}\})?$/.test(source)) return undefined;
-    const base = source.replace(/\{width=\d{1,4}\}$/, '');
-    return base + (width === null ? '' : '{width=' + width + '}');
+    if ((width !== null && !validImageWidth(width)) || source.length > MAX_INLINE_LENGTH || /[\r\n]/.test(source)) return undefined;
+    const token = makeLinkReader(source)(0);
+    if (!token?.image || token.end !== source.length) return undefined;
+    return source.slice(0, token.baseEnd) + (width === null ? '' : '{width=' + width + '}');
+}
+
+// Encode actual filesystem names once, segment by segment. Keep slash separators;
+// escape characters encodeURIComponent leaves unescaped but Markdown treats specially.
+export function markdownLocalImage(relativePath: string): string {
+    const encoded = relativePath.split('/').map(part => encodeURIComponent(part).replace(/[!'()*]/g, c => '%' + c.charCodeAt(0).toString(16).toUpperCase())).join('/');
+    return '![image](' + encoded + ')';
 }
 
 export function renderInline(text: string, imageUri: (src: string) => string | undefined, depth = 0, locateImage?: ImageLocation, baseOffset = 0): string {
-    if (depth > 8) return escapeHtml(text);
-    const token = /(`[^`]+`)|(!?\[([^\]]*)\]\(\s*(<[^>]*>|[^)]*?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\)(?:\{width=\d{1,4}\})?)|(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_|==[^=]+==|~~[^~]+~~)|(<(?:red|orange|yellow|green|blue|purple|gray)>[^<]*<\/(?:red|orange|yellow|green|blue|purple|gray)>|<mark>[^<]*<\/mark>|<span style="color:\s*(?:red|orange|yellow|green|blue|purple|gray);?">[^<]*<\/span>)/gi;
+    if (depth > 8 || text.length > MAX_INLINE_LENGTH) return escapeHtml(text);
+    const next = makeNextFinder(text);
+    const readLink = makeLinkReader(text, next);
+    const colorToken = /<(?:red|orange|yellow|green|blue|purple|gray)>[^<]*<\/(?:red|orange|yellow|green|blue|purple|gray)>|<mark>[^<]*<\/mark>|<span style="color:\s*(?:red|orange|yellow|green|blue|purple|gray);?">[^<]*<\/span>/iy;
     let result = '', last = 0;
-    for (const m of text.matchAll(token)) {
-        result += escapeHtml(text.slice(last, m.index));
-        const full = m[0];
-        if (m[1]) result += '<code>' + escapeHtml(full.slice(1, -1)) + '</code>';
-        else if (m[2]) {
-            const label = escapeHtml(m[3]);
-            const ref = m[4].trim().replace(/^<(.*)>$/, '$1');
-            if (full.startsWith('!')) {
-                const uri = imageUri(ref);
-                const widthMatch = /\{width=(\d{1,4})\}$/.exec(full);
-                const width = widthMatch && validImageWidth(Number(widthMatch[1])) ? Number(widthMatch[1]) : undefined;
-                const id = uri && locateImage?.(full, baseOffset + (m.index || 0));
-                const attrs = id ? ' data-image-id="' + escapeHtml(id) + '"' : '';
-                const sizing = width === undefined ? '' : 'width:' + width + 'px;';
-                result += uri ? '<img src="' + escapeHtml(uri) + '" alt="' + label + '" referrerpolicy="no-referrer"' + attrs + ' style="max-width:100%;' + sizing + '">'
-                    : '<span class="img-missing">图片未找到或不允许: ' + escapeHtml(ref) + '</span>';
-            } else {
-                const url = safeExternalUrl(ref);
-                result += (url ? '<a href="' + escapeHtml(url) + '" rel="noopener noreferrer">' + label + '</a>' : label) + escapeHtml(/\{width=\d{1,4}\}$/.exec(full)?.[0] || '');
+    for (let i = 0; i < text.length;) {
+        const ch = text[i];
+        let end = i, rendered: string | undefined;
+        if (ch === '[' || (ch === '!' && text[i + 1] === '[')) {
+            const token = readLink(i);
+            if (token) {
+                end = token.end;
+                const full = text.slice(i, end);
+                const label = escapeHtml(token.label), ref = token.ref;
+                if (token.image) {
+                    const uri = imageUri(ref);
+                    const id = uri && locateImage?.(full, baseOffset + i);
+                    const attrs = id ? ' data-image-id="' + escapeHtml(id) + '"' : '';
+                    const sizing = validImageWidth(token.width) ? 'width:' + token.width + 'px;' : '';
+                    rendered = uri ? '<img src="' + escapeHtml(uri) + '" alt="' + label + '" referrerpolicy="no-referrer"' + attrs + ' style="max-width:100%;' + sizing + '">'
+                        : '<span class="img-missing">图片未找到或不允许: ' + escapeHtml(ref) + '</span>';
+                } else {
+                    const url = safeExternalUrl(ref);
+                    rendered = (url ? '<a href="' + escapeHtml(url) + '" rel="noopener noreferrer">' + label + '</a>' : label) + escapeHtml(text.slice(token.baseEnd, end));
+                }
             }
-        } else if (m[5]) {
-            const bold = full.startsWith('**') || full.startsWith('__');
-            const mark = full.startsWith('==');
-            const strike = full.startsWith('~~');
-            const n = bold || mark || strike ? 2 : 1;
-            const tag = bold ? 'strong' : mark ? 'mark' : strike ? 's' : 'em';
-            result += '<' + tag + '>' + renderInline(full.slice(n, -n), imageUri, depth + 1, locateImage, baseOffset + (m.index || 0) + n) + '</' + tag + '>';
-        } else if (/^<mark>/i.test(full)) result += '<mark>' + escapeHtml(full.slice(6, -7)) + '</mark>';
-        else {
-            const colored = parseColorMarkup(full);
-            result += colored ? '<span class="md-' + colored.color + '">' + escapeHtml(colored.text) + '</span>' : escapeHtml(full);
+        } else if (ch === '`') {
+            const stop = next(ch, i + 1);
+            if (stop > i + 1) { end = stop + 1; rendered = '<code>' + escapeHtml(text.slice(i + 1, stop)) + '</code>'; }
+        } else if (ch === '*' || ch === '_' || ch === '=' || ch === '~') {
+            const double = text[i + 1] === ch;
+            const widths = double ? [2, 1] : [1];
+            for (const n of widths) {
+                if (n === 1 && (ch === '=' || ch === '~')) continue;
+                const stop = next(ch, i + n);
+                if (stop <= i + n || !text.startsWith(ch.repeat(n), stop)) continue;
+                const tag = ch === '=' ? 'mark' : ch === '~' ? 's' : n === 2 ? 'strong' : 'em';
+                end = stop + n;
+                rendered = '<' + tag + '>' + renderInline(text.slice(i + n, stop), imageUri, depth + 1, locateImage, baseOffset + i + n) + '</' + tag + '>';
+                break;
+            }
+        } else if (ch === '<') {
+            colorToken.lastIndex = i;
+            const m = colorToken.exec(text);
+            if (m) {
+                const full = m[0], colored = parseColorMarkup(full);
+                end = i + full.length;
+                rendered = /^<mark>/i.test(full) ? '<mark>' + escapeHtml(full.slice(6, -7)) + '</mark>'
+                    : colored ? '<span class="md-' + colored.color + '">' + escapeHtml(colored.text) + '</span>' : escapeHtml(full);
+            }
         }
-        last = (m.index || 0) + full.length;
+        if (rendered !== undefined && end > i) {
+            result += escapeHtml(text.slice(last, i)) + rendered;
+            i = last = end;
+        } else i++;
     }
     return result + escapeHtml(text.slice(last));
 }

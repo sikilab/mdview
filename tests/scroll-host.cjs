@@ -6,9 +6,9 @@ const root = path.resolve(__dirname,'..');
 const uri=p=>({fsPath:p,scheme:'file',toString(){return p;}});
 const doc={uri:uri(path.join(root,'test.md')),languageId:'markdown',version:1,lineCount:200,getText:()=>Array.from({length:200},(_,i)=>'line '+i).join('\n')};
 const editor={document:doc,selection:{active:{line:10}},revealRange(range){ this.revealed=range.start.line; visible({textEditor:this,visibleRanges:[{start:{line:this.revealed}}]}); }};
-const messages=[];let selection,visible,active,changed,inbound,open;
+const messages=[];let selection,visible,active,changed,rawInbound,open;
 const noop=()=>({dispose(){}});
-const panel={webview:{cspSource:"'self'",asWebviewUri:u=>u.fsPath,postMessage:m=>messages.push(m),onDidReceiveMessage(fn){inbound=fn;}},onDidDispose:noop,reveal(){}};
+const panel={webview:{cspSource:"'self'",asWebviewUri:u=>u.fsPath,postMessage:m=>messages.push(m),onDidReceiveMessage(fn){rawInbound=fn;}},onDidDispose:noop,reveal(){}};
 const vscode={Uri:{file:uri,joinPath:(base,...parts)=>uri(path.join(base.fsPath,...parts))},
  commands:{registerCommand(name,fn){if(name==='md-view.openPreview')open=fn;return noop();}},
  workspace:{getWorkspaceFolder:()=>({uri:uri(root)}),onDidChangeTextDocument(fn){changed=fn;return noop();}},
@@ -16,7 +16,9 @@ const vscode={Uri:{file:uri,joinPath:(base,...parts)=>uri(path.join(base.fsPath,
  ViewColumn:{Beside:2},TextEditorSelectionChangeKind:{Mouse:2,Keyboard:1},TextEditorRevealType:{AtTop:2,InCenterIfOutsideViewport:1},Range:class{constructor(line){this.start={line};}}, Selection:class{constructor(line){this.active={line};}}};
 const file=path.join(root,'out/extension.js');const mod=new Module(file,module);mod.filename=file;mod.paths=module.paths;const req=mod.require.bind(mod);mod.require=n=>n==='vscode'?vscode:req(n);mod._compile(fs.readFileSync(file,'utf8'),file);
 const sleep=ms=>new Promise(r=>setTimeout(r,ms));
-const moves=()=>messages.filter(m=>m.command==='syncScroll');
+const context=()=>messages.filter(m=>m.command==='updatePreviewContent').at(-1)?.context||panel.webview.html.match(/let previewContext = "([a-f0-9]+)"/)[1];
+const inbound=m=>rawInbound({...m,context:context()});
+const moves=()=>messages.filter(m=>m.command==='syncScroll').map(({context,...m})=>m);
 (async()=>{
  mod.exports.activate({extensionUri:uri(root),subscriptions:[]});open();
  assert.ok(panel.webview.html.includes("requestedAnchor = { line: 10"));

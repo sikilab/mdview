@@ -2,11 +2,11 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomBytes } from 'crypto';
-import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage, markdownImageUrl, formatSelectedText, resizeImageMarkup, ImageLocation } from './previewSecurity';
+import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage, markdownImageUrl, markdownLocalImage, formatSelectedText, resizeImageMarkup, ImageLocation } from './previewSecurity';
 import { readClipboardImage, isPngFile } from './clipboardImage';
 
 interface ImageEditTarget { line: number; start: number; source: string; }
-let previewImageSnapshot: { document: vscode.TextDocument; version: number; targets: Map<string, ImageEditTarget> } | undefined;
+let previewImageSnapshot: { context: string; panel: vscode.WebviewPanel; document: vscode.TextDocument; version: number; targets: Map<string, ImageEditTarget> } | undefined;
 let currentPanel: vscode.WebviewPanel | undefined = undefined;
 let currentDocument: vscode.TextDocument | undefined = undefined;
 let currentEditor: vscode.TextEditor | undefined = undefined;
@@ -24,6 +24,42 @@ let visibleSyncTimer: NodeJS.Timeout | undefined;
 let pendingTopLine: number | undefined;
 let lastCursorSyncAt = 0;
 
+interface EditTarget {
+    editor: vscode.TextEditor;
+    document: vscode.TextDocument;
+    version: number;
+    selection: vscode.Selection;
+    active: Pick<vscode.Position, "line" | "character">;
+    anchor: Pick<vscode.Position, "line" | "character">;
+    context?: string;
+    panel?: vscode.WebviewPanel;
+}
+function captureEditTarget(editor: vscode.TextEditor, context?: string): EditTarget {
+    const selection = editor.selection;
+    const active = selection.active;
+    const anchor = selection.anchor ?? active;
+    return { editor, document: editor.document, version: editor.document.version, selection,
+        active: { line: active.line, character: active.character }, anchor: { line: anchor.line, character: anchor.character },
+        context, panel: context ? currentPanel : undefined };
+}
+function samePosition(a: Pick<vscode.Position, "line" | "character">, b: Pick<vscode.Position, "line" | "character">): boolean {
+    return a.line === b.line && a.character === b.character;
+}
+function validEditTarget(target: EditTarget): boolean {
+    const { editor, document } = target;
+    if (document.isClosed || editor.document !== document || document.version !== target.version ||
+        !samePosition(editor.selection.active, target.active) || !samePosition(editor.selection.anchor ?? editor.selection.active, target.anchor)) return false;
+    return target.context ? currentPanel === target.panel && currentEditor === editor && currentDocument === document &&
+        previewImageSnapshot?.context === target.context && previewImageSnapshot.version === document.version
+        : vscode.window.activeTextEditor === editor;
+}
+function postSyncMessage(line: number, mode: 'cursor' | 'top') {
+    const snapshot = previewImageSnapshot;
+    if (snapshot && snapshot.panel === currentPanel && snapshot.document === currentDocument) {
+        snapshot.panel.webview.postMessage({ command: 'syncScroll', line, mode, context: snapshot.context });
+    }
+}
+
 function cancelVisibleSync() {
     if (visibleSyncTimer) clearTimeout(visibleSyncTimer);
     visibleSyncTimer = undefined;
@@ -36,7 +72,7 @@ function syncEditorCursor(editor: vscode.TextEditor) {
         lastCursorSyncAt = Date.now();
         setActiveScrollSyncSource('editor');
     }
-    currentPanel?.webview.postMessage({ command: 'syncScroll', line: editor.selection.active.line, mode: 'cursor' });
+    postSyncMessage(editor.selection.active.line, 'cursor');
 }
 let contextExtensionUri: vscode.Uri;
 
@@ -71,11 +107,9 @@ export function activate(context: vscode.ExtensionContext) {
             vscode.window.showWarningMessage('请先打开一个 Markdown 文件');
             return;
         }
-        const result = await insertImageFromFileAndGetMarkdown(editor.document);
-        if (!result) {
-            return;
-        }
-        await insertMarkdownAtCursorAndRefreshPreview(editor, editor.document, result.markdown);
+        const target = captureEditTarget(editor);
+        const result = await insertImageFromFileAndGetMarkdown(target.document, () => validEditTarget(target));
+        if (result) await insertMarkdownAtCursorAndRefreshPreview(target, result.markdown);
     });
 
     // 监听文档变化，实时更新预览
@@ -138,7 +172,7 @@ export function activate(context: vscode.ExtensionContext) {
             if (line === undefined || !currentPanel || !scrollSyncEnabled || isSyncingEditorFromPreview ||
                 isEditing || editor !== currentEditor || editor.document !== currentDocument || Date.now() - lastCursorSyncAt < 100) return;
             setActiveScrollSyncSource('editor');
-            currentPanel.webview.postMessage({ command: 'syncScroll', line, mode: 'top' });
+            postSyncMessage(line, 'top');
         }, 32);
     });
 
@@ -195,9 +229,13 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
     }, null, context.subscriptions);
 
     // 处理 Webview 发来的消息
-    currentPanel.webview.onDidReceiveMessage(
+    const boundPanel = currentPanel;
+    boundPanel.webview.onDidReceiveMessage(
         async (message) => {
-            if (!currentDocument || !validPreviewMessage(message, currentDocument.lineCount)) return;
+            const snapshot = previewImageSnapshot;
+            if (!currentDocument || currentDocument.isClosed || currentPanel !== boundPanel || !snapshot ||
+                snapshot.panel !== boundPanel || snapshot.document !== currentDocument || snapshot.version !== currentDocument.version ||
+                !validPreviewMessage(message, currentDocument.lineCount) || message.context !== snapshot.context) return;
             if (message.command === 'scrollToLine') {
                 const editor = currentEditor;
                 if (editor && currentDocument && editor.document === currentDocument) {
@@ -228,35 +266,22 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
                     const range = new vscode.Range(line, 0, line, 0);
                     currentEditor.revealRange(range, vscode.TextEditorRevealType.AtTop);
                 }
-            } else if (message.command === 'insertImageAtCursor') {
-                if (currentDocument && currentEditor && currentEditor.document === currentDocument) {
-                    const doc = currentDocument, editor = currentEditor;
-                    const result = await pasteImageAndGetMarkdown(doc);
-                    if (result && currentDocument === doc && currentEditor === editor) {
-                        await insertMarkdownAtCursorAndRefreshPreview(editor, doc, result.markdown);
-                    }
-                } else {
-                    vscode.window.showWarningMessage('请先在编辑器中点击光标位置');
-                }
-            } else if (message.command === 'insertImageFromFileAtCursor') {
-                if (currentDocument && currentEditor && currentEditor.document === currentDocument) {
-                    const doc = currentDocument, editor = currentEditor;
-                    const result = await insertImageFromFileAndGetMarkdown(doc);
-                    if (result && currentDocument === doc && currentEditor === editor) {
-                        await insertMarkdownAtCursorAndRefreshPreview(editor, doc, result.markdown);
-                    }
+            } else if (message.command === 'insertImageAtCursor' || message.command === 'insertImageFromFileAtCursor') {
+                if (currentEditor?.document === currentDocument) {
+                    const target = captureEditTarget(currentEditor, snapshot.context);
+                    const guard = () => validEditTarget(target);
+                    const result = message.command === 'insertImageAtCursor'
+                        ? await pasteImageAndGetMarkdown(target.document, guard)
+                        : await insertImageFromFileAndGetMarkdown(target.document, guard);
+                    if (result) await insertMarkdownAtCursorAndRefreshPreview(target, result.markdown);
                 } else {
                     vscode.window.showWarningMessage('请先在编辑器中点击光标位置');
                 }
             } else if (message.command === 'formatSelection') {
-                const editor = currentEditor, doc = currentDocument;
-                if (editor && doc && editor.document === doc) await applySelectionFormat(editor, message.format);
+                if (currentEditor?.document === currentDocument) await applySelectionFormat(captureEditTarget(currentEditor, snapshot.context), message.format);
             } else if (message.command === 'insertNetworkImage') {
-                const editor = currentEditor, doc = currentDocument;
                 const markdown = markdownImageUrl(message.url);
-                if (editor && doc && editor.document === doc && markdown) {
-                    await insertMarkdownAtCursorAndRefreshPreview(editor, doc, markdown);
-                }
+                if (markdown && currentEditor?.document === currentDocument) await insertMarkdownAtCursorAndRefreshPreview(captureEditTarget(currentEditor, snapshot.context), markdown);
             } else if (message.command === 'resizeImage') {
                 const snapshot = previewImageSnapshot, doc = currentDocument, editor = currentEditor;
                 const target = snapshot?.targets.get(message.id);
@@ -345,12 +370,13 @@ function updatePreview(document: vscode.TextDocument, panel: vscode.WebviewPanel
 
 function updatePreviewWithContent(content: string, document: vscode.TextDocument, panel: vscode.WebviewPanel, initialLine?: number) {
     const { html, toc, imageTargets } = parseMarkdown(content, document, panel.webview);
-    previewImageSnapshot = { document, version: document.version, targets: imageTargets };
+    const context = randomBytes(16).toString('hex');
+    previewImageSnapshot = { context, panel, document, version: document.version, targets: imageTargets };
     const cursorLine = currentEditor?.document === document ? currentEditor.selection.active.line : null;
     
     if (isFirstLoad) {
         // 首次加载，设置完整 HTML
-        panel.webview.html = getWebviewContent(html, toc, panel.webview, contextExtensionUri, initialLine, scrollSyncEnabled);
+        panel.webview.html = getWebviewContent(html, toc, panel.webview, contextExtensionUri, initialLine, scrollSyncEnabled, context);
         isFirstLoad = false;
     } else {
         // 增量更新，只更新内容部分，保持滚动位置
@@ -359,7 +385,8 @@ function updatePreviewWithContent(content: string, document: vscode.TextDocument
             html: html,
             toc: toc,
             initialLine,
-            cursorLine
+            cursorLine,
+            context
         });
     }
 }
@@ -609,7 +636,7 @@ function generateTocHtml(toc: TocItem[]): string {
     return html;
 }
 
-function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview, extensionUri: vscode.Uri, initialLine?: number, syncEnabled = true): string {
+function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview, extensionUri: vscode.Uri, initialLine?: number, syncEnabled = true, initialContext = randomBytes(16).toString('hex')): string {
     const tocHtml = generateTocHtml(toc);
     // 通过 .js 入口加载 mermaid：VS Code 1.70 的 webview 对 .mjs 返回 application/unknown，模块脚本无法执行
     const mermaidUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'mermaid-entry.js'));
@@ -1190,6 +1217,10 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
     </script>
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
+        let previewContext = ${JSON.stringify(initialContext)};
+        function postPreviewMessage(message, context = previewContext) {
+            vscode.postMessage({ ...message, context });
+        }
         let tocData = ${tocJson};
         let scrollSyncEnabled = ${syncEnabled};
         let isSyncingPreviewFromEditor = false;
@@ -1635,7 +1666,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             if (activeScrollSyncSource === source) return;
             activeScrollSyncSource = source;
             lastEditorSyncedLine = -1;
-            vscode.postMessage({ command: 'setScrollSyncSource', source: source });
+            postPreviewMessage({ command: 'setScrollSyncSource', source: source });
         }
 
         function beginPreviewInteraction() {
@@ -1650,7 +1681,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             requestedAnchor = null;
             clearTimeout(scrollSyncTimeout);
             scrollSyncTimeout = undefined;
-            vscode.postMessage({ command: 'setScrollSync', enabled: enabled });
+            postPreviewMessage({ command: 'setScrollSync', enabled: enabled });
         }
 
         // 目录折叠功能
@@ -1688,7 +1719,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         const colorMenu = document.getElementById('colorMenu');
         document.querySelectorAll('[data-format]').forEach(button => button.addEventListener('click', () => {
             colorMenu.open = false;
-            vscode.postMessage({ command: 'formatSelection', format: button.dataset.format });
+            postPreviewMessage({ command: 'formatSelection', format: button.dataset.format });
         }));
         document.getElementById('insertImageBtn').addEventListener('click', () => { imageMenu.open = false; insertImage(); });
         document.getElementById('insertImageFromFileBtn').addEventListener('click', () => { imageMenu.open = false; insertImageFromFile(); });
@@ -1701,6 +1732,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         const networkInput = document.getElementById('networkImageUrl');
         const networkStatus = document.getElementById('networkImageStatus');
         const networkConfirm = document.getElementById('networkImageConfirm');
+        let networkContext = null;
         function getNetworkUrl() {
             try {
                 const value = networkInput.value.trim();
@@ -1713,14 +1745,15 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             networkConfirm.disabled = true;
             networkStatus.textContent = '输入 HTTPS 图片地址后直接插入。';
         }
-        function closeNetworkDialog() { networkDialog.hidden = true; resetNetworkDialog(); }
+        function closeNetworkDialog() { networkDialog.hidden = true; networkContext = null; resetNetworkDialog(); }
         function insertNetworkImage() {
             const url = getNetworkUrl();
             if (!url) { networkStatus.textContent = '请输入有效的 HTTPS 图片地址。'; return; }
-            vscode.postMessage({ command: 'insertNetworkImage', url }); closeNetworkDialog();
+            if (networkContext === previewContext) postPreviewMessage({ command: 'insertNetworkImage', url }, networkContext);
+            closeNetworkDialog();
         }
         document.getElementById('insertNetworkImageBtn').addEventListener('click', () => {
-            imageMenu.open = false; networkInput.value = ''; resetNetworkDialog(); networkDialog.hidden = false; networkInput.focus();
+            imageMenu.open = false; networkInput.value = ''; resetNetworkDialog(); networkContext = previewContext; networkDialog.hidden = false; networkInput.focus();
         });
         networkInput.addEventListener('input', () => {
             networkConfirm.disabled = !getNetworkUrl();
@@ -1737,11 +1770,11 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         document.getElementById('imageModal').addEventListener('click', closeImageModal);
 
         function insertImage() {
-            vscode.postMessage({ command: 'insertImageAtCursor' });
+            postPreviewMessage({ command: 'insertImageAtCursor' });
         }
 
         function insertImageFromFile() {
-            vscode.postMessage({ command: 'insertImageFromFileAtCursor' });
+            postPreviewMessage({ command: 'insertImageFromFileAtCursor' });
         }
 
         // 图片查看大图功能
@@ -1803,7 +1836,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 };
                 const showWidth = width => { wrap.style.width = width + 'px'; img.style.width = '100%'; label.textContent = width + ' px'; };
                 const commitWidth = width => {
-                    if (img.isConnected) vscode.postMessage({ command: 'resizeImage', id, width });
+                    if (img.isConnected) postPreviewMessage({ command: 'resizeImage', id, width });
                 };
                 handle.addEventListener('pointerdown', event => {
                     if (event.button !== 0 || !img.naturalWidth) return;
@@ -1869,7 +1902,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             // Only the separate table-of-contents action needs to scroll the preview.
             if (revealPreview) syncScrollToLine(line, 'top');
             setCursorHighlight(line);
-            vscode.postMessage({ command: 'scrollToLine', line: line });
+            postPreviewMessage({ command: 'scrollToLine', line: line });
         }
 
         function scrollToLine(line) {
@@ -1904,8 +1937,10 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         });
         previewDiv.addEventListener('scroll', () => {
             if (!scrollSyncEnabled || isSyncingPreviewFromEditor || activeScrollSyncSource !== 'preview' || scrollSyncTimeout) return;
+            const gestureContext = previewContext;
             scrollSyncTimeout = setTimeout(() => {
                 scrollSyncTimeout = undefined;
+                if (gestureContext !== previewContext) return;
                 if (!scrollSyncEnabled || isSyncingPreviewFromEditor || activeScrollSyncSource !== 'preview') return;
                 const top = previewDiv.getBoundingClientRect().top + 24;
                 let closest = null;
@@ -1924,7 +1959,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                     const line = Math.min(end, start + Math.floor(fraction * (end - start + 1)));
                     if (line !== lastEditorSyncedLine) {
                         lastEditorSyncedLine = line;
-                        vscode.postMessage({ command: 'scrollEditorToLine', line: line });
+                        postPreviewMessage({ command: 'scrollEditorToLine', line: line });
                     }
                 }
             }, 32);
@@ -1933,7 +1968,9 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         // 监听来自扩展的消息
         window.addEventListener('message', event => {
             const message = event.data;
+            if (message.command !== 'updatePreviewContent' && message.context !== previewContext) return;
             if (message.command === 'syncScroll') {
+                if (message.mode === 'cursor' && !networkDialog.hidden) closeNetworkDialog();
                 // A manual scroll changes the viewport, not the actual cursor.
                 if (message.mode === 'cursor' && Number.isInteger(message.line)) setCursorHighlight(message.line);
                 if (scrollSyncEnabled && Number.isInteger(message.line)) {
@@ -1942,29 +1979,26 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                     syncScrollToLine(requestedAnchor.line, requestedAnchor.mode);
                 }
             } else if (message.command === 'scrollToInsertedImage') {
-                // 滚动到新插入的图片位置
-                setTimeout(() => {
-                    const images = previewDiv.querySelectorAll('img');
-                    if (images.length > 0) {
-                        // 找到最接近指定行的图片
-                        let targetImg = images[images.length - 1]; // 默认最后一个
-                        const targetLine = message.line;
-                        images.forEach(img => {
-                            const parent = img.closest('[data-line]');
-                            if (parent) {
-                                const imgLine = parseInt(parent.getAttribute('data-line'));
-                                if (imgLine >= targetLine) {
-                                    targetImg = img;
-                                }
-                            }
-                        });
-                        requestedAnchor = null;
-                        lockPreviewSyncFromEditor();
-                        targetImg.scrollIntoView({ behavior: 'auto', block: 'center' });
-                    }
-                }, 200);
+                const context = message.context;
+                const imageId = message.imageId;
+                const targetLine = message.line;
+                // Resolve only a source ID from this exact render; never select later images.
+                requestAnimationFrame(() => {
+                    if (context !== previewContext) return;
+                    const targetImg = typeof imageId === 'string' && /^[a-f0-9]{24}$/.test(imageId)
+                        ? previewDiv.querySelector('img[data-image-id="' + imageId + '"]') : null;
+                    const target = targetImg || (Number.isInteger(targetLine) ? findSourceElement(targetLine, true) : null);
+                    if (!target) return;
+                    setScrollSyncSource('editor');
+                    requestedAnchor = scrollSyncEnabled ? { line: targetLine, mode: 'cursor' } : null;
+                    lockPreviewSyncFromEditor();
+                    target.scrollIntoView({ behavior: 'auto', block: 'center' });
+                });
             } else if (message.command === 'updatePreviewContent') {
-                // 增量更新预览内容，保持滚动位置
+                // Invalidate stale gestures and dialogs before replacing their source mapping.
+                if (typeof message.context !== 'string' || !/^[a-f0-9]{32}$/.test(message.context)) return;
+                if (!networkDialog.hidden) closeNetworkDialog();
+                previewContext = message.context;
                 lockPreviewSyncFromEditor();
                 const scrollTop = previewDiv.scrollTop;
                 previewDiv.innerHTML = message.html;
@@ -2115,21 +2149,31 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
 </html>`;
 }
 
-async function insertMarkdownAtCursorAndRefreshPreview(
-    editor: vscode.TextEditor,
-    document: vscode.TextDocument,
-    markdown: string
-): Promise<boolean> {
-    const position = editor.selection.active;
-    const insertLine = position.line;
-    const success = await editor.edit((editBuilder) => {
-        editBuilder.insert(position, markdown);
-    });
-    if (success && currentPanel && currentDocument === document) {
+async function insertMarkdownAtCursorAndRefreshPreview(target: EditTarget, markdown: string): Promise<boolean> {
+    if (!validEditTarget(target)) {
+        vscode.window.showWarningMessage('文档或光标已变化，已取消插入，请重新操作');
+        return false;
+    }
+    const { editor, document, version } = target;
+    const position = new vscode.Position(target.active.line, target.active.character);
+    const startOffset = document.offsetAt(position);
+    const success = await editor.edit(editBuilder => editBuilder.insert(position, markdown));
+    if (success && currentPanel && currentDocument === document && currentEditor === editor &&
+        document.version === version + 1 && document.getText().slice(startOffset, startOffset + markdown.length) === markdown) {
         updatePreview(document, currentPanel);
-        setTimeout(() => {
-            currentPanel?.webview.postMessage({ command: 'scrollToInsertedImage', line: insertLine });
-        }, 100);
+        const snapshot = previewImageSnapshot!;
+        let imageId: string | undefined;
+        let line = position.line;
+        let firstOffset = Infinity;
+        for (const [id, image] of snapshot.targets) {
+            const offset = document.offsetAt(new vscode.Position(image.line, image.start));
+            if (offset >= startOffset && offset + image.source.length <= startOffset + markdown.length && offset < firstOffset) {
+                imageId = id;
+                firstOffset = offset;
+                line = image.line;
+            }
+        }
+        snapshot.panel.webview.postMessage({ command: 'scrollToInsertedImage', line, imageId, context: snapshot.context });
     }
     return success;
 }
@@ -2141,7 +2185,7 @@ function ensureImageDirectory(imagesDir: string) {
 }
 
 async function insertImageFromFileAndGetMarkdown(
-    document: vscode.TextDocument
+    document: vscode.TextDocument, guard = () => true
 ): Promise<{ markdown: string } | null> {
     if (document.uri.scheme !== 'file') {
         vscode.window.showWarningMessage('请先保存 Markdown 文件到本地后再插入图片');
@@ -2157,7 +2201,7 @@ async function insertImageFromFileAndGetMarkdown(
             图片: ['png', 'jpg', 'jpeg', 'gif', 'webp', 'bmp', 'svg', 'ico']
         }
     });
-    if (!uris?.length) {
+    if (!uris?.length || !guard()) {
         return null;
     }
 
@@ -2166,11 +2210,20 @@ async function insertImageFromFileAndGetMarkdown(
     const baseStamp = new Date().toISOString().replace(/[:.]/g, '-');
     const lines: string[] = [];
     const errors: string[] = [];
+    const created: string[] = [];
+    const cancel = () => {
+        for (const file of created) { try { fs.unlinkSync(file); } catch {} }
+        return null;
+    };
 
     for (let i = 0; i < uris.length; i++) {
+        if (!guard()) return cancel();
+        if (uris[i].scheme !== 'file') continue;
         const srcPath = uris[i].fsPath;
         try {
             const resolvedSrc = path.resolve(srcPath);
+            const ext = path.extname(srcPath).toLowerCase();
+            if (!/^\.(png|jpe?g|gif|webp|bmp|svg|ico)$/.test(ext) || !fs.statSync(srcPath).isFile()) throw new Error('不支持的图片文件类型');
             const relUnderImages = path.relative(resolvedImagesDir, resolvedSrc);
             const alreadyInDocumentImages =
                 relUnderImages !== '' &&
@@ -2183,22 +2236,26 @@ async function insertImageFromFileAndGetMarkdown(
                     errors.push(`${path.basename(srcPath)}: 无法计算相对路径`);
                     continue;
                 }
-                lines.push(`![image](${relativePath})`);
+                ensureImageDirectory(imagesDir);
+                const markup = markdownLocalImage(relativePath);
+                if (!resolveLocalImage(markup.slice(9, -1), docDir, [docDir])) throw new Error('不允许的本地图片路径');
+                lines.push(markup);
             } else {
                 ensureImageDirectory(imagesDir);
-                const ext = path.extname(srcPath).toLowerCase();
-                if (!/^\.(png|jpe?g|gif|webp|bmp|svg|ico)$/.test(ext)) throw new Error('不支持的图片文件类型');
+
                 const destName = `image-${baseStamp}-${i}${ext}`;
                 const destPath = path.join(imagesDir, destName);
                 await fs.promises.copyFile(srcPath, destPath, fs.constants.COPYFILE_EXCL);
+                created.push(destPath);
                 const relativePath = `images/${destName}`.replace(/\\/g, '/');
-                lines.push(`![image](${relativePath})`);
+                lines.push(markdownLocalImage(relativePath));
             }
         } catch (error) {
             errors.push(`${path.basename(srcPath)}: ${(error as Error).message}`);
         }
     }
 
+    if (!guard()) return cancel();
     if (lines.length === 0) {
         if (errors.length > 0) {
             vscode.window.showErrorMessage(
@@ -2222,22 +2279,24 @@ async function insertImageFromFileAndGetMarkdown(
 
 // Native OS clipboard; one shared implementation for toolbar and smart paste.
 async function smartPaste(editor: vscode.TextEditor) {
-    if (editor.document.uri.scheme === 'file' && (process.platform === 'darwin' || process.platform === 'win32')) {
+    const target = captureEditTarget(editor);
+    if (target.document.uri.scheme === 'file' && (process.platform === 'darwin' || process.platform === 'win32')) {
         try {
             if (await readClipboardImage()) {
-                const doc = editor.document;
-                const result = await pasteImageAndGetMarkdown(doc);
-                if (result && editor.document === doc && !doc.isClosed) await insertMarkdownAtCursorAndRefreshPreview(editor, doc, result.markdown);
+                if (!validEditTarget(target)) return;
+                const result = await pasteImageAndGetMarkdown(target.document, () => validEditTarget(target));
+                if (result) await insertMarkdownAtCursorAndRefreshPreview(target, result.markdown);
                 return;
             }
         } catch (error) {
             vscode.window.showWarningMessage('无法读取系统图片剪贴板，将执行普通粘贴：' + (error as Error).message);
         }
     }
-    await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
+    if (validEditTarget(target)) await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
 }
 
-async function pasteImageAndGetMarkdown(document: vscode.TextDocument): Promise<{markdown: string, imagePath: string} | null> {
+async function pasteImageAndGetMarkdown(document: vscode.TextDocument, guard = () => true): Promise<{markdown: string, imagePath: string} | null> {
+    if (!guard()) return null;
     if ((process.platform !== 'darwin' && process.platform !== 'win32') || document.uri.scheme !== 'file') {
         vscode.window.showWarningMessage('请在 Windows 或 macOS 的本地已保存 Markdown 文件中粘贴图片');
         return null;
@@ -2254,6 +2313,7 @@ async function pasteImageAndGetMarkdown(document: vscode.TextDocument): Promise<
             vscode.window.showWarningMessage('剪贴板中没有 PNG 或 TIFF 图片');
             return null;
         }
+        if (!guard()) { try { fs.unlinkSync(imagePath); } catch {} return null; }
         if (!isPngFile(imagePath)) throw new Error('剪贴板未返回有效 PNG 图片（最大 50 MB）');
         const relativePath = 'images/' + imageName;
         vscode.window.showInformationMessage('图片已保存到 ' + relativePath);
@@ -2265,28 +2325,29 @@ async function pasteImageAndGetMarkdown(document: vscode.TextDocument): Promise<
     }
 }
 
-async function applySelectionFormat(editor: vscode.TextEditor, format: string): Promise<void> {
-    const doc = editor.document, selection = editor.selection, text = doc.getText(selection);
+async function applySelectionFormat(target: EditTarget, format: string): Promise<void> {
+    if (!validEditTarget(target)) return;
+    const {editor, document: doc, selection} = target;
+    const text = doc.getText(selection);
     if (!text.trim() || /[\r\n]/.test(text)) {
         vscode.window.showInformationMessage('请先在 Markdown 编辑器中选中一行内的文字');
         return;
     }
     let replacement: string | undefined;
     if (format === 'link') {
-        const version = doc.version;
         const url = await vscode.window.showInputBox({
             title: '插入链接', prompt: '输入 HTTPS、HTTP 或 mailto 链接',
             validateInput: value => safeExternalUrl(value.trim()) ? undefined : '请输入有效链接'
         });
-        if (!url || doc.isClosed || doc.version !== version || currentDocument !== doc || currentEditor !== editor) return;
+        if (!url || !validEditTarget(target)) return;
         const safe = safeExternalUrl(url.trim());
         if (safe && !/[\[\]]/.test(text)) replacement = '[' + text + '](<' + safe.replace(/</g, '%3C').replace(/>/g, '%3E') + '>)';
     } else {
         replacement = formatSelectedText(text, format);
     }
-    if (replacement === undefined) return;
+    if (replacement === undefined || !validEditTarget(target)) return;
     const start = doc.offsetAt(selection.start);
-    if (await editor.edit(builder => builder.replace(selection, replacement!))) {
+    if (await editor.edit(builder => builder.replace(selection, replacement!)) && !doc.isClosed && currentEditor === editor && currentDocument === doc && doc.version === target.version + 1) {
         editor.selection = new vscode.Selection(doc.positionAt(start), doc.positionAt(start + replacement.length));
         if (currentPanel && doc === currentDocument) updatePreview(doc, currentPanel);
     }

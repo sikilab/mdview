@@ -122,3 +122,16 @@ test('image width syntax preserves URL, label and title and only replaces its ow
   assert.equal(validPreviewMessage({command:'resizeImage',id,width:null},1),true);
   for (const m of [{id:'bad',width:32},{id,width:'32'},{id,width:4097},{id,width:-32},{id,width:32.5}]) assert.equal(validPreviewMessage({command:'resizeImage',...m},1),false);
 });
+
+test('long and malformed inline strings render in bounded time without losing text', () => {
+  const {escapeHtml, MAX_INLINE_LENGTH} = require('../out/previewSecurity');
+  const {performance} = require('node:perf_hooks');
+  const oversized = '['.repeat(40000) + '<script>literal</script>' + '中'.repeat(1000000);
+  const start=performance.now();
+  assert.equal(renderInline(oversized,()=>undefined),escapeHtml(oversized));
+  for (const value of ['['.repeat(16000), '[x]('.repeat(3900), '<red>'.repeat(3100), '[x](<'.repeat(3100), '[x]('.repeat(2000)+' '.repeat(7000)]) {
+    assert.ok(value.length<=MAX_INLINE_LENGTH);
+    assert.equal(renderInline(value,()=>undefined),escapeHtml(value));
+  }
+  assert.ok(performance.now()-start<1000,'malformed inputs must not block extension host');
+});

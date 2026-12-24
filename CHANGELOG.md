@@ -1,5 +1,13 @@
 # 更新日志 / Change Log
 
+## 0.0.18 本地验收版本 / Local acceptance build (not released)
+
+- 长行异常 Markdown 解析改为有界扫描，超长行安全显示为原文 / Bounded inline parsing; extremely long lines safely fall back to escaped text.
+- 预览和异步编辑绑定当前面板、文档版本、光标及渲染上下文 / Bind preview actions and asynchronous edits to the current panel, document version, selection and render context.
+- 插图后定位到本次插入的第一张实际图片，而非文档末尾图片 / Reveal the actual first newly inserted image, not the last image in the document.
+- 本地图片路径按文件名编码，支持空格、中文、括号、百分号等；拒绝符号链接目的地 / Encode local image paths; reject symlink destinations.
+- 更新开发/测试依赖，并将安全、模拟宿主和 Chromium 回归纳入 npm test / Refresh development dependencies and integrate security, mocked host and Chromium regression suites.
+
 ## 0.0.17 local acceptance test (not released)
 
 - Reverse click-to-source navigation for preview paragraphs, headings, list items, quotes and exact table rows.
