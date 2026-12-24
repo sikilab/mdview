@@ -1,5 +1,11 @@
 # 更新日志 / Change Log
 
+## 0.0.14 local acceptance test (not released)
+
+- Direct HTTPS image insertion, no mandatory preview step.
+- Proportional image resize handle, double-click reset, preserved click-to-enlarge.
+- Persist display width as a validated `{width=320}` Markdown extension. Each image maps to its exact source range; stale IDs cannot edit another document.
+
 ## 0.0.13 local acceptance test (not released)
 
 - Seven safe text colors (red, orange, yellow, green, blue, purple, gray) with light/dark contrast.

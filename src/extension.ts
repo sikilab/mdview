@@ -2,9 +2,11 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomBytes } from 'crypto';
-import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage, markdownImageUrl, formatSelectedText } from './previewSecurity';
+import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage, markdownImageUrl, formatSelectedText, resizeImageMarkup, ImageLocation } from './previewSecurity';
 import { readClipboardImage, isPngFile } from './clipboardImage';
 
+interface ImageEditTarget { line: number; start: number; source: string; }
+let previewImageSnapshot: { document: vscode.TextDocument; version: number; targets: Map<string, ImageEditTarget> } | undefined;
 let currentPanel: vscode.WebviewPanel | undefined = undefined;
 let currentDocument: vscode.TextDocument | undefined = undefined;
 let currentEditor: vscode.TextEditor | undefined = undefined;
@@ -166,6 +168,7 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
 
     currentPanel.onDidDispose(() => {
         currentPanel = undefined;
+        previewImageSnapshot = undefined;
         currentDocument = undefined;
         currentEditor = undefined;
         clearEditorSyncLock();
@@ -231,6 +234,20 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
                 const markdown = markdownImageUrl(message.url);
                 if (editor && doc && editor.document === doc && markdown) {
                     await insertMarkdownAtCursorAndRefreshPreview(editor, doc, markdown);
+                }
+            } else if (message.command === 'resizeImage') {
+                const snapshot = previewImageSnapshot, doc = currentDocument, editor = currentEditor;
+                const target = snapshot?.targets.get(message.id);
+                if (!snapshot || !target || !doc || !editor || editor.document !== doc || snapshot.document !== doc || snapshot.version !== doc.version) {
+                    if (doc && currentPanel) updatePreview(doc, currentPanel);
+                    return;
+                }
+                const range = new vscode.Range(target.line, target.start, target.line, target.start + target.source.length);
+                const replacement = resizeImageMarkup(target.source, message.width);
+                if (doc.getText(range) !== target.source || replacement === undefined) return;
+                if (replacement !== target.source) {
+                    const applied = await editor.edit(builder => builder.replace(range, replacement));
+                    if (!applied && currentPanel && currentDocument === doc) updatePreview(doc, currentPanel);
                 }
             } else if (message.command === 'setScrollSync') {
                 // 设置滚动同步状态
@@ -305,7 +322,8 @@ function updatePreview(document: vscode.TextDocument, panel: vscode.WebviewPanel
 }
 
 function updatePreviewWithContent(content: string, document: vscode.TextDocument, panel: vscode.WebviewPanel) {
-    const { html, toc } = parseMarkdown(content, document, panel.webview);
+    const { html, toc, imageTargets } = parseMarkdown(content, document, panel.webview);
+    previewImageSnapshot = { document, version: document.version, targets: imageTargets };
     const docDir = path.dirname(document.uri.fsPath);
     
     if (isFirstLoad) {
@@ -328,9 +346,10 @@ interface TocItem {
     line: number;
 }
 
-function parseMarkdown(content: string, document: vscode.TextDocument, webview: vscode.Webview): { html: string; toc: TocItem[] } {
+function parseMarkdown(content: string, document: vscode.TextDocument, webview: vscode.Webview): { html: string; toc: TocItem[]; imageTargets: Map<string, ImageEditTarget> } {
     const lines = content.split('\n');
     const toc: TocItem[] = [];
+    const imageTargets = new Map<string, ImageEditTarget>();
     let html = '';
     let inCodeBlock = false;
     let codeBlockLanguage = '';
@@ -343,6 +362,13 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
 
     for (let i = 0; i < lines.length; i++) {
         let line = lines[i];
+        const locateImage = (source: string, start: number) => {
+            // Only map exact source bytes; even table/heading offsets must match.
+            if (lines[i].slice(start, start + source.length) !== source) return undefined;
+            const id = randomBytes(12).toString('hex');
+            imageTargets.set(id, { line: i, start, source });
+            return id;
+        };
 
         // 检测代码块
         if (line.trim().startsWith('```')) {
@@ -383,19 +409,26 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
                 continue;
             }
             
-            const cells = line.trim().slice(1, -1).split('|').map(cell => cell.trim());
+            const trimmed = line.trim();
+            let cellOffset = line.indexOf(trimmed) + 1;
+            const cells = trimmed.slice(1, -1).split('|').map(rawCell => {
+                const text = rawCell.trim();
+                const offset = cellOffset + (text ? rawCell.indexOf(text) : 0);
+                cellOffset += rawCell.length + 1;
+                return { text, offset };
+            });
             const isHeader = i + 1 < lines.length && /^\|[\s\-:|]+\|$/.test(lines[i + 1].trim());
             
             if (isHeader) {
                 tableHtml += '<thead><tr>';
                 cells.forEach(cell => {
-                    tableHtml += `<th>${parseInlineMarkdown(cell, docDir, webview, roots)}</th>`;
+                    tableHtml += `<th>${parseInlineMarkdown(cell.text, docDir, webview, roots, locateImage, cell.offset)}</th>`;
                 });
                 tableHtml += '</tr></thead>\n<tbody>\n';
             } else {
                 tableHtml += '<tr>';
                 cells.forEach(cell => {
-                    tableHtml += `<td>${parseInlineMarkdown(cell, docDir, webview, roots)}</td>`;
+                    tableHtml += `<td>${parseInlineMarkdown(cell.text, docDir, webview, roots, locateImage, cell.offset)}</td>`;
                 });
                 tableHtml += '</tr>\n';
             }
@@ -419,13 +452,13 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
                 if (level <= 4) {
                     toc.push({ level, text: text.replace(/<\/?(?:red|orange|yellow|green|blue|purple|gray|mark)>/gi, ''), line: i });
                 }
-                html += `<h${level} id="line-${i}" class="heading" data-line="${i}">${parseInlineMarkdown(text, docDir, webview, roots)}</h${level}>\n`;
+                html += `<h${level} id="line-${i}" class="heading" data-line="${i}">${parseInlineMarkdown(text, docDir, webview, roots, locateImage, line.indexOf(trimmedLine) + trimmedLine.indexOf(text, headingMatch[1].length))}</h${level}>\n`;
                 continue;
             }
         }
 
         // 使用内联解析
-        line = parseInlineMarkdown(line, docDir, webview, roots);
+        line = parseInlineMarkdown(line, docDir, webview, roots, locateImage);
 
         // 解析无序列表
         if (lines[i].match(/^[-*+]\s+/)) {
@@ -468,7 +501,7 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
         html += `<pre data-line="${codeBlockStartLine}"><code class="language-${escapeHtml(codeBlockLanguage)}">${escapeHtml(source)}</code></pre>\n`;
     }
 
-    return { html, toc };
+    return { html, toc, imageTargets };
 }
 
 function createMermaidBlockHtml(source: string, line: number): string {
@@ -488,13 +521,13 @@ function createMermaidBlockHtml(source: string, line: number): string {
 }
 
 // 解析内联 Markdown 元素
-function parseInlineMarkdown(line: string, docDir: string, webview: vscode.Webview, roots: string[]): string {
+function parseInlineMarkdown(line: string, docDir: string, webview: vscode.Webview, roots: string[], locateImage?: ImageLocation, baseOffset = 0): string {
     return renderInline(line, ref => {
         const external = safeExternalUrl(ref, true);
         if (external) return external;
         const local = resolveLocalImage(ref, docDir, roots);
         return local ? webview.asWebviewUri(vscode.Uri.file(local)).toString() : undefined;
-    });
+    }, 0, locateImage, baseOffset);
 }
 
 // 生成可折叠的目录 HTML
@@ -704,7 +737,6 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         .network-image-actions button { padding: 7px 11px; cursor: pointer; border-radius: 4px; color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); border: 1px solid var(--vscode-panel-border); }
         .network-image-actions button:disabled { opacity: .45; cursor: default; }
         .network-image-actions #networkImageConfirm { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
-        #networkImagePreview { max-width: 100%; max-height: 220px; object-fit: contain; justify-self: center; }
         #networkImageStatus { font-size: 12px; color: var(--vscode-descriptionForeground); }
         .content-area {
             flex: 1;
@@ -785,11 +817,15 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             border-radius: 4px;
             margin: 8px 0;
             cursor: pointer;
-            transition: transform 0.2s;
         }
-        img:hover {
-            transform: scale(1.02);
-        }
+        .image-resizable { display: inline-block; position: relative; max-width: 100%; vertical-align: middle; margin: 8px 0; line-height: 0; }
+        .image-resizable img { display: block; margin: 0; max-width: 100%; height: auto; cursor: zoom-in; }
+        .image-resizable:hover, .image-resizable:focus-within, .image-resizable.is-resizing { outline: 1px solid var(--vscode-focusBorder, #569cd6); outline-offset: 1px; }
+        .image-resize-handle { display: block; position: absolute; right: 0; bottom: 0; width: 20px; height: 20px; padding: 0; border-radius: 4px 0 4px 0; border: 1px solid #ffffffb0; background: #1633bb; color: white; cursor: nwse-resize; touch-action: none; opacity: 0; }
+        .image-resize-handle::after { content: ''; display: block; position: absolute; right: 4px; bottom: 4px; width: 8px; height: 8px; border-right: 2px solid white; border-bottom: 2px solid white; }
+        .image-resize-label { position: absolute; right: 23px; bottom: 2px; background: #17212f; color: #fff; padding: 4px 6px; border-radius: 4px; font-size: 11px; line-height: 1.1; opacity: 0; pointer-events: none; white-space: nowrap; }
+        .image-resizable:hover .image-resize-handle, .image-resizable:hover .image-resize-label, .image-resizable:focus-within .image-resize-handle, .image-resizable:focus-within .image-resize-label, .image-resizable.is-resizing .image-resize-handle, .image-resizable.is-resizing .image-resize-label { opacity: 1; }
+        @media (hover: none) { .image-resize-handle, .image-resize-label { opacity: 1; } }
         /* 本地图片未找到时的占位提示（由 webview 脚本替换破图生成） */
         .img-missing {
             display: inline-block;
@@ -1064,11 +1100,9 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             <h3 id="networkImageTitle">插入网络图片</h3>
             <label for="networkImageUrl">HTTPS 图片地址</label>
             <input type="url" id="networkImageUrl" placeholder="https://..." autocomplete="off" maxlength="4096">
-            <div id="networkImageStatus" role="status">输入地址后点击预览，将访问该图片服务器。</div>
-            <img id="networkImagePreview" alt="网络图片预览" referrerpolicy="no-referrer" hidden>
+            <div id="networkImageStatus" role="status">输入 HTTPS 图片地址后直接插入。</div>
             <div class="network-image-actions">
                 <button type="button" id="networkImageCancel">取消</button>
-                <button type="button" id="networkImageLoad">预览</button>
                 <button type="button" id="networkImageConfirm" disabled>插入</button>
             </div>
         </div>
@@ -1612,18 +1646,8 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         colorMenu.addEventListener('keydown', event => { if (event.key === 'Escape') colorMenu.open = false; });
         const networkDialog = document.getElementById('networkImageDialog');
         const networkInput = document.getElementById('networkImageUrl');
-        const networkPreview = document.getElementById('networkImagePreview');
         const networkStatus = document.getElementById('networkImageStatus');
         const networkConfirm = document.getElementById('networkImageConfirm');
-        let previewedUrl = '';
-        function resetNetworkPreview() {
-            previewedUrl = '';
-            networkConfirm.disabled = true;
-            networkPreview.hidden = true;
-            networkPreview.removeAttribute('src');
-            networkStatus.textContent = '输入地址后点击预览，将访问该图片服务器。';
-        }
-        function closeNetworkDialog() { networkDialog.hidden = true; resetNetworkPreview(); }
         function getNetworkUrl() {
             try {
                 const value = networkInput.value.trim();
@@ -1632,34 +1656,30 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
             } catch { return ''; }
         }
-        document.getElementById('insertNetworkImageBtn').addEventListener('click', () => {
-            imageMenu.open = false; networkInput.value = ''; resetNetworkPreview(); networkDialog.hidden = false; networkInput.focus();
-        });
-        networkInput.addEventListener('input', resetNetworkPreview);
-        document.getElementById('networkImageCancel').addEventListener('click', closeNetworkDialog);
-        networkDialog.addEventListener('click', event => { if (event.target === networkDialog) closeNetworkDialog(); });
-        networkDialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); closeNetworkDialog(); } });
-        document.getElementById('networkImageLoad').addEventListener('click', () => {
-            resetNetworkPreview();
+        function resetNetworkDialog() {
+            networkConfirm.disabled = true;
+            networkStatus.textContent = '输入 HTTPS 图片地址后直接插入。';
+        }
+        function closeNetworkDialog() { networkDialog.hidden = true; resetNetworkDialog(); }
+        function insertNetworkImage() {
             const url = getNetworkUrl();
             if (!url) { networkStatus.textContent = '请输入有效的 HTTPS 图片地址。'; return; }
-            previewedUrl = url;
-            networkStatus.textContent = '正在加载图片…';
-            networkPreview.src = url;
+            vscode.postMessage({ command: 'insertNetworkImage', url }); closeNetworkDialog();
+        }
+        document.getElementById('insertNetworkImageBtn').addEventListener('click', () => {
+            imageMenu.open = false; networkInput.value = ''; resetNetworkDialog(); networkDialog.hidden = false; networkInput.focus();
         });
-        networkPreview.addEventListener('load', () => {
-            if (previewedUrl && previewedUrl === getNetworkUrl() && networkPreview.src === previewedUrl) {
-                networkPreview.hidden = false; networkConfirm.disabled = false; networkStatus.textContent = '预览成功，可插入文档。';
-            }
+        networkInput.addEventListener('input', () => {
+            networkConfirm.disabled = !getNetworkUrl();
+            networkStatus.textContent = networkConfirm.disabled && networkInput.value.trim() ? '请输入有效的 HTTPS 图片地址。' : '输入 HTTPS 图片地址后直接插入。';
         });
-        networkPreview.addEventListener('error', () => {
-            if (previewedUrl) { networkPreview.hidden = true; networkConfirm.disabled = true; networkStatus.textContent = '图片加载失败，请检查地址或访问权限。'; }
+        document.getElementById('networkImageCancel').addEventListener('click', closeNetworkDialog);
+        networkDialog.addEventListener('click', event => { if (event.target === networkDialog) closeNetworkDialog(); });
+        networkDialog.addEventListener('keydown', event => {
+            if (event.key === 'Escape') { event.stopPropagation(); closeNetworkDialog(); }
+            if (event.key === 'Enter' && event.target === networkInput) { event.preventDefault(); if (getNetworkUrl()) insertNetworkImage(); }
         });
-        networkConfirm.addEventListener('click', () => {
-            if (!networkConfirm.disabled && previewedUrl && previewedUrl === getNetworkUrl()) {
-                vscode.postMessage({ command: 'insertNetworkImage', url: previewedUrl }); closeNetworkDialog();
-            }
-        });
+        networkConfirm.addEventListener('click', insertNetworkImage);
         document.getElementById('scrollSyncCheckbox').addEventListener('change', event => toggleScrollSync(event.target.checked));
         document.getElementById('imageModal').addEventListener('click', closeImageModal);
 
@@ -1699,16 +1719,81 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             img.replaceWith(placeholder);
         }
         function initImageClickHandlers() {
-            previewDiv.querySelectorAll('img').forEach(img => {
-                img.addEventListener('error', function() { markMissingImage(img); });
-                if (img.hasAttribute('data-missing-src') || (img.complete && img.naturalWidth === 0)) {
-                    markMissingImage(img);
-                    return;
-                }
-                img.onclick = function(e) {
-                    e.preventDefault();
-                    openImageModal(this.src);
+            previewDiv.querySelectorAll('img[data-image-id]').forEach(img => {
+                if (img.closest('.image-resizable')) return;
+                const id = img.dataset.imageId;
+                const wrap = document.createElement('span');
+                wrap.className = 'image-resizable';
+                img.replaceWith(wrap);
+                wrap.appendChild(img);
+                const handle = document.createElement('button');
+                handle.type = 'button'; handle.className = 'image-resize-handle';
+                handle.title = '拖动调整宽度；双击恢复原始尺寸；方向键微调';
+                handle.setAttribute('aria-label', '调整图片宽度');
+                const label = document.createElement('span');
+                label.className = 'image-resize-label';
+                wrap.append(handle, label);
+                img.draggable = false;
+                const updateLabel = () => { label.textContent = Math.round(img.getBoundingClientRect().width) + ' px'; };
+                const missing = () => { markMissingImage(img); handle.remove(); label.remove(); wrap.classList.remove('image-resizable'); };
+                img.addEventListener('load', updateLabel);
+                img.addEventListener('error', missing);
+                if (img.complete && img.naturalWidth === 0) { missing(); return; }
+                img.addEventListener('click', event => { event.preventDefault(); openImageModal(img.src); });
+                wrap.addEventListener('pointerenter', updateLabel);
+                handle.addEventListener('focus', updateLabel);
+                let drag = null;
+                const boundWidth = value => {
+                    const parent = wrap.parentElement;
+                    const available = parent && parent.clientWidth > 0 ? parent.clientWidth : previewDiv.clientWidth - 48;
+                    return Math.round(Math.max(32, Math.min(4096, Math.max(32, available), value)));
                 };
+                const showWidth = width => { wrap.style.width = width + 'px'; img.style.width = '100%'; label.textContent = width + ' px'; };
+                const commitWidth = width => {
+                    if (img.isConnected) vscode.postMessage({ command: 'resizeImage', id, width });
+                };
+                handle.addEventListener('pointerdown', event => {
+                    if (event.button !== 0 || !img.naturalWidth) return;
+                    event.preventDefault(); event.stopPropagation();
+                    drag = { startX: event.clientX, startWidth: img.getBoundingClientRect().width, width: null, previousWrap: wrap.style.width, previousImg: img.style.width };
+                    wrap.classList.add('is-resizing');
+                    handle.setPointerCapture(event.pointerId);
+                    updateLabel();
+                });
+                handle.addEventListener('pointermove', event => {
+                    if (!drag) return;
+                    event.preventDefault(); event.stopPropagation();
+                    const delta = event.clientX - drag.startX;
+                    if (Math.abs(delta) < 2 && drag.width === null) return;
+                    drag.width = boundWidth(drag.startWidth + delta);
+                    showWidth(drag.width);
+                });
+                handle.addEventListener('pointerup', event => {
+                    if (!drag) return;
+                    event.preventDefault(); event.stopPropagation();
+                    const last = drag; drag = null; wrap.classList.remove('is-resizing');
+                    if (last.width !== null) commitWidth(last.width);
+                });
+                handle.addEventListener('pointercancel', () => {
+                    if (!drag) return;
+                    wrap.style.width = drag.previousWrap; img.style.width = drag.previousImg;
+                    drag = null; wrap.classList.remove('is-resizing'); updateLabel();
+                });
+                handle.addEventListener('dblclick', event => { event.preventDefault(); event.stopPropagation(); commitWidth(null); });
+                handle.addEventListener('keydown', event => {
+                    if (event.key === 'Home') { event.preventDefault(); commitWidth(null); }
+                    else if (event.key === 'ArrowLeft' || event.key === 'ArrowRight') {
+                        event.preventDefault(); const width = boundWidth(img.getBoundingClientRect().width + (event.key === 'ArrowLeft' ? -16 : 16));
+                        showWidth(width); commitWidth(width);
+                    }
+                });
+                updateLabel();
+            });
+            // Backward-compatible handling for any safe image without a source mapping.
+            previewDiv.querySelectorAll('img:not([data-image-id])').forEach(img => {
+                img.addEventListener('error', () => markMissingImage(img));
+                if (img.complete && img.naturalWidth === 0) { markMissingImage(img); return; }
+                img.onclick = event => { event.preventDefault(); openImageModal(img.src); };
             });
         }
         initImageClickHandlers();

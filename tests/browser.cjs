@@ -18,15 +18,25 @@ const {parseMarkdown,getWebviewContent}=mod.exports._test;
 const markdown = [
 '# 测试标题','## 二级目录','**bold** [safe](https://example.com) <red>需要复核</red> <blue>蓝色信息</blue> <green>绿色完成</green> <orange>橙色提醒</orange> <yellow>黄色提示</yellow> <purple>紫色说明</purple> <gray>灰色备注</gray> ==重要== ~~删除~~',
 '<scr'+'ipt>window.pwned=1</scr'+'ipt>', '[bad](command:test)', '![bad](javascript:alert(1))',
+'![first](https://example.com/example.png){width=240}', '![second](https://example.com/example.png){width=180}', '![local](icon.png){width=120}',
 '```mermaid','flowchart TD',' A[企业任务设置] --> B[生成或更新属期任务]',' B --> C{是否需要创建任务}',' C -->|需要| D[创建待交接任务]',' C -->|不需要| E[不创建任务]',' D --> F{申报结果}',' F -->|异常| G[申报异常]',' F -->|正常| H[申报待确认]',' H --> I{扣款结果}',' I -->|正常| J[已完成]',' I -->|异常| K[扣款异常]','```',
 '```mermaid','sequenceDiagram',' participant Alice as 产品经理',' participant Bob as 业务系统',' Alice->>Bob: 发起申报',' Bob-->>Alice: 确认结果',' Note over Alice,Bob: 核对申报信息','```',
 '```mermaid','%%{init: {"securityLevel":"loose"}}%%','flowchart TD',' A-->B','```'
 ].join('\n');
 const document={uri:uri(path.join(root,'test.md'))};
+const testWebview={cspSource:"'self'",asWebviewUri:u=>'/'+path.relative(root,u.fsPath)};
+let lastParsed;
+const {resizeImageMarkup}=require('../out/previewSecurity');
+const duplicate='![a](https://example.com/example.png)';
+const offsetFixture=['# title '+duplicate, '| '+duplicate+' | '+duplicate+' |', '| --- | --- |', '| '+duplicate+' | '+duplicate+' |', '**'+duplicate+'**', '```',''+duplicate,'```'].join('\n');
+const mapped=parseMarkdown(offsetFixture,document,testWebview);
+assert.equal(mapped.imageTargets.size,6);
+for(const item of mapped.imageTargets.values()) assert.equal(offsetFixture.split('\n')[item.line].slice(item.start,item.start+item.source.length),item.source);
+assert.equal(new Set([...mapped.imageTargets.values()].map(m=>m.line+':'+m.start)).size,6);
 const server=http.createServer((req,res)=>{
   const url = new URL(req.url,'http://localhost');
   if(url.pathname === '/') { const webview={cspSource:"'self'",asWebviewUri: u=>'/'+path.relative(root,u.fsPath)};
-    const parsed=parseMarkdown(markdown,document,webview); let html=getWebviewContent(parsed.html,parsed.toc,webview,uri(root));
+    const parsed=parseMarkdown(markdown,document,webview); lastParsed=parsed; let html=getWebviewContent(parsed.html,parsed.toc,webview,uri(root));
     const light = url.searchParams.get('theme') === 'light';
     html = html.replace('<body>', '<body class="' + (light ? 'vscode-light' : 'vscode-dark') + '">');
     const injected = light ? '--vscode-editor-background:#fff;--vscode-editor-foreground:#202b3c;--vscode-sideBar-background:#f3f5f8;--vscode-panel-border:#dbe0e8;--vscode-descriptionForeground:#526078;--vscode-foreground:#334155;--vscode-button-secondaryBackground:#e5e9f2;--vscode-button-secondaryForeground:#26354d;--vscode-button-background:#1633bb;--vscode-button-foreground:#fff;--vscode-input-background:#fff;--vscode-input-foreground:#22324b;--vscode-editorWidget-background:#fff;' : '--vscode-editor-background:#141a22;--vscode-editor-foreground:#e2e8f0;--vscode-sideBar-background:#1b2430;--vscode-panel-border:#46546a;--vscode-descriptionForeground:#bac8dc;--vscode-foreground:#e2e8f0;--vscode-button-secondaryBackground:#283648;--vscode-button-secondaryForeground:#e2e8f0;--vscode-button-background:#8bb4ff;--vscode-button-foreground:#142338;--vscode-input-background:#202c3d;--vscode-input-foreground:#e2e8f0;--vscode-editorWidget-background:#202c3d;';
@@ -34,6 +44,7 @@ const server=http.createServer((req,res)=>{
     // VS Code API shim is injected by Playwright before page scripts.
     res.setHeader('Content-Type','text/html'); return res.end(html);
   }
+  if(url.pathname==='/icon.png') {res.setHeader('Content-Type','image/png'); return res.end(fs.readFileSync(path.join(root,'icon.png')));}
   const file=path.join(root,url.pathname);
   if(!file.startsWith(path.join(root,'media')+path.sep)) { res.writeHead(404); return res.end(); }
   if (fs.existsSync(file)) {res.setHeader('Content-Type','text/javascript'); return res.end(fs.readFileSync(file));}
@@ -46,8 +57,10 @@ const server=http.createServer((req,res)=>{
     const page=await browser.newPage({viewport:{width:1150,height:820}});
     const errors=[];page.on('pageerror',e=>errors.push(e.message));page.on('console',m=>{if(m.type()==='error') console.log('browser console:',m.text());});
     await page.addInitScript(()=>{window.messages=[];window.acquireVsCodeApi=()=>({postMessage:m=>window.messages.push(m)});});
-    const png=Buffer.from('iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+aH1kAAAAASUVORK5CYII=','base64');
+    const png=fs.readFileSync(path.join(root,'icon.png'));
+    let networkDialogRequests=0;
     await page.route('https://example.com/example.png', route=>route.fulfill({status:200,contentType:'image/png',body:png}));
+    await page.route('https://example.com/direct.png', route=>{networkDialogRequests++;return route.fulfill({status:200,contentType:'image/png',body:png});});
     const url='http://127.0.0.1:'+server.address().port;
     await page.goto(url);
     await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===2,{},{timeout:30000});
@@ -117,14 +130,69 @@ const server=http.createServer((req,res)=>{
     await page.locator('#imageMenu summary').click();
     await page.locator('#insertNetworkImageBtn').click();
     await page.locator('#networkImageUrl').fill('javascript:alert(1)');
-    await page.locator('#networkImageLoad').click();
     assert.equal(await page.locator('#networkImageConfirm').isDisabled(),true);
-    await page.locator('#networkImageUrl').fill('https://example.com/example.png');
-    await page.locator('#networkImageLoad').click();
+    await page.locator('#networkImageUrl').fill('https://example.com/direct.png');
+    assert.equal(await page.locator('#networkImageLoad').count(),0);
     await page.locator('#networkImageConfirm:enabled').waitFor();
     await page.locator('#networkImageConfirm').click();
-    assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='insertNetworkImage'&&m.url==='https://example.com/example.png')));
+    assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='insertNetworkImage'&&m.url==='https://example.com/direct.png')));
 
+    assert.equal(networkDialogRequests,0,'network dialog must not fetch image before Markdown insert');
+    // Real browser pointer drag; then simulate the host applying the exact mapped source edit.
+    const first=page.locator('#preview img[alt="first"]');
+    const second=page.locator('#preview img[alt="second"]');
+    const local=page.locator('#preview img[alt="local"]');
+    await first.scrollIntoViewIfNeeded();
+    await page.waitForFunction(()=>[...document.querySelectorAll('#preview img[data-image-id]')].every(i=>i.complete&&i.naturalWidth>0));
+    assert.equal(Math.round((await first.boundingBox()).width),240);
+    assert.equal(Math.round((await second.boundingBox()).width),180);
+    assert.equal(Math.round((await local.boundingBox()).width),120);
+    const imageId=await first.getAttribute('data-image-id');
+    const oldTarget=lastParsed.imageTargets.get(imageId);
+    assert.ok(oldTarget);
+    await first.hover();
+    const handle=first.locator('..').locator('.image-resize-handle');
+    await handle.hover();
+    const handleRect=await handle.boundingBox();
+    await page.mouse.move(handleRect.x+10,handleRect.y+10);
+    await page.mouse.down();
+    await page.mouse.move(handleRect.x-70,handleRect.y-70,{steps:8});
+    await page.mouse.up();
+    const resize=await page.evaluate(id=>window.messages.findLast(m=>m.command==='resizeImage'&&m.id===id),imageId);
+    assert.ok(resize, 'resize sent to host');
+    assert.equal(resize.width,160);
+    assert.equal(Math.round((await first.boundingBox()).width),160);
+    assert.equal(Math.round((await first.boundingBox()).height),160);
+    assert.equal(Math.round((await second.boundingBox()).width),180);
+    assert.equal(resizeImageMarkup(oldTarget.source,resize.width),'![first](https://example.com/example.png){width=160}');
+    const lines=markdown.split('\n');
+    lines[oldTarget.line]=lines[oldTarget.line].slice(0,oldTarget.start)+resizeImageMarkup(oldTarget.source,resize.width)+lines[oldTarget.line].slice(oldTarget.start+oldTarget.source.length);
+    const updated=parseMarkdown(lines.join('\n'),document,testWebview);
+    await page.evaluate(data=>window.postMessage(data,'*'),{command:'updatePreviewContent',html:updated.html,toc:updated.toc});
+    await page.waitForFunction(oldId=>document.querySelector('#preview img[alt="first"]').dataset.imageId!==oldId,imageId);
+    assert.equal(Math.round((await first.boundingBox()).width),160);
+    assert.equal(Math.round((await first.boundingBox()).height),160);
+    assert.equal(Math.round((await second.boundingBox()).width),180);
+    assert.notEqual(await first.getAttribute('data-image-id'),imageId);
+    await first.hover();
+    await first.locator('..').locator('.image-resize-handle').dblclick();
+    assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='resizeImage'&&m.width===null)));
+    await local.scrollIntoViewIfNeeded();
+    await local.hover();
+    const localId=await local.getAttribute('data-image-id');
+    const localHandle=local.locator('..').locator('.image-resize-handle');
+    await localHandle.hover();
+    const localRect=await localHandle.boundingBox();
+    await page.mouse.move(localRect.x+10,localRect.y+10);
+    await page.mouse.down();
+    await page.mouse.move(localRect.x+58,localRect.y+58,{steps:6});
+    await page.mouse.up();
+    assert.ok(await page.evaluate(id=>window.messages.some(m=>m.command==='resizeImage'&&m.id===id&&m.width===168),localId));
+    assert.equal(Math.round((await local.boundingBox()).height),168);
+    await first.click();
+    await page.locator('#imageModal.active').waitFor();
+    await page.locator('.image-modal-close').click();
+    await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===2);
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='insertImageAtCursor')&&window.messages.some(m=>m.command==='insertImageFromFileAtCursor')));
     await page.locator('.mermaid-open-button').first().click();
     await page.locator('#mermaidViewerDialog').waitFor({state:'visible'});

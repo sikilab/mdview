@@ -100,3 +100,25 @@ test('seven allowed colors, legacy span, repaint, and reset remain safe', () => 
   assert.ok(renderInline('<span style="color:blue; background:url(x)">test</span>',()=> '').includes('&lt;span'));
   assert.equal(validPreviewMessage({command:'formatSelection',format:'pink'},1),false);
 });
+test('image width syntax preserves URL, label and title and only replaces its own suffix', () => {
+  const {resizeImageMarkup,validImageWidth}=require('../out/previewSecurity');
+  const original='![图](<https://example.com/a(b).png> "title")';
+  assert.equal(resizeImageMarkup(original,320),original+'{width=320}');
+  assert.equal(resizeImageMarkup(original+'{width=320}',180),original+'{width=180}');
+  assert.equal(resizeImageMarkup(original+'{width=320}',null),original);
+  assert.equal(resizeImageMarkup('arbitrary text',320),undefined);
+  assert.equal(resizeImageMarkup(original+'\nother',320),undefined);
+  for (const n of [0,31,4097,-1,1.2,'320',NaN]) assert.equal(validImageWidth(n),false);
+  const info=[];
+  const rendered=renderInline('前 '+original+'{width=320} 后 '+original, x=>x,0,(source,offset)=>{info.push({source,offset});return 'a'.repeat(24)});
+  assert.ok(rendered.includes('width:320px;'));
+  assert.equal(info.length,2);
+  assert.equal(info[0].offset,2);
+  assert.equal(info[0].source,original+'{width=320}');
+  assert.equal(info[1].source,original);
+  assert.ok(renderInline('[link](https://example.com){width=300}',()=> '').endsWith('{width=300}'));
+  const id='a'.repeat(24);
+  assert.equal(validPreviewMessage({command:'resizeImage',id,width:320},1),true);
+  assert.equal(validPreviewMessage({command:'resizeImage',id,width:null},1),true);
+  for (const m of [{id:'bad',width:32},{id,width:'32'},{id,width:4097},{id,width:-32},{id,width:32.5}]) assert.equal(validPreviewMessage({command:'resizeImage',...m},1),false);
+});

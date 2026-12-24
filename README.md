@@ -57,7 +57,8 @@ MD View 是一款适用于 VS Code 和 Cursor 的 Markdown 预览插件，支持
 #### 标记文字与网络图片
 
 - 在 Markdown 编辑器中选中同一行内文字，点击预览工具栏的加粗、斜体、删除线、文字颜色、高亮或链接按钮；支持红、橙、黄、绿、蓝、紫、灰七种颜色，例如 `<red>标红</red>`、`<blue>蓝色</blue>`、`<green>绿色</green>`，以及 `==高亮==`、`~~删除线~~`。
-- “插入图片 → 插入网络图片”，输入 HTTPS 图片地址，点击预览后确认插入。图片直接由预览访问原始地址，不上传至服务器。
+- “插入图片 → 插入网络图片”，输入 HTTPS 图片地址后直接插入，无需先预览。图片直接由预览访问原始地址，不上传至服务器。
+- 鼠标移至图片，拖动右下角等比例调整宽度；松开时写入 Markdown 的 `{width=320}`（像素）扩展属性。双击拖动手柄恢复原始尺寸，点击图片仍可查看大图。
 
 ### 📁 图片目录结构
 
@@ -142,7 +143,8 @@ MD View is a Markdown preview extension for VS Code and Cursor with table-of-con
 #### Text formatting and network images
 
 - Select text within one line in the Markdown editor and use the preview toolbar, or write `<red>red</red>`, `<blue>blue</blue>`, `<green>green</green>`, `==highlight==`, or `~~strike~~`. Seven named colors adapt to light and dark themes.
-- Choose “Insert Image → Network Image”, enter an HTTPS image URL, preview, and confirm. The preview retrieves the image directly from its original host rather than uploading it.
+- Choose “Insert Image → Network Image”, enter an HTTPS image URL and insert directly. The preview retrieves the image directly from its original host rather than uploading it.
+- Hover an image and drag the bottom-right handle to resize proportionally. Releasing the handle writes the display width to Markdown as `{width=320}` (pixels). Double-click the handle to reset, or click the image to enlarge.
 
 ### 📁 Image Directory Structure
 
