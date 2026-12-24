@@ -206,10 +206,85 @@ const server=http.createServer((req,res)=>{
     await page.waitForTimeout(100);
     await page.locator('#mermaidClose').click();
     await page.evaluate(()=>window.postMessage({command:'updatePreviewContent', html:'<p data-line="0"><strong>updated</strong></p>', toc:[{level:1,text:'Updated',line:0}]},'*'));
-    await page.locator('#preview strong').waitFor();
+    await page.locator('#preview strong').filter({hasText:'updated'}).waitFor();
     assert.equal(await page.locator('#preview strong').innerText(),'updated');
     await page.locator('.toc-text').click();
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='scrollToLine'&&m.line===0)));
+    // Reproduce a long PRD with lists, a table in 3.3, and a diagram in 3.4.
+    const scrollLines=['# Long PRD', ...Array.from({length:35},(_,i)=>'Paragraph '+i),
+      '### 3.3 Exception paths', '| Case | Trigger | Result |', '| --- | --- | --- |',
+      ...Array.from({length:25},(_,i)=>'| Exception '+i+' | Trigger '+i+' | Result '+i+' |'),
+      '### 3.4 Return flow', '```mermaid', 'flowchart TD', ' A-->B', ' B-->C', '```',
+      ...Array.from({length:45},(_,i)=>'- List item '+i), '> quoted text', '---', ...Array.from({length:30},(_,i)=>'End '+i)];
+    const scrollParsed=parseMarkdown(scrollLines.join('\n'),document,testWebview);
+    const row=scrollLines.findIndex(s=>s.startsWith('| Exception 12'));
+    const heading=scrollLines.indexOf('### 3.4 Return flow');
+    const list=scrollLines.indexOf('- List item 18');
+    const block=scrollLines.indexOf('```mermaid');
+    const post=async m=>page.evaluate(data=>window.postMessage(data,'*'),m);
+    const seen=async (line, selector='')=>page.waitForFunction(({line,selector})=>{
+        const el=document.querySelector('#preview '+selector+'[data-line="'+line+'"]');
+        if(!el) return false;
+        const a=el.getBoundingClientRect(), b=document.querySelector('#preview').getBoundingClientRect();
+        return a.bottom>b.top+8&&a.top<b.bottom-8;
+    },{line,selector});
+    const top=()=>page.locator('#preview').evaluate(e=>e.scrollTop);
+    await post({command:'updatePreviewContent',html:scrollParsed.html,toc:scrollParsed.toc,initialLine:row});
+    await seen(row,'tr');
+    await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===1);
+    await seen(row,'tr');
+    // Simulate a large asynchronous image/layout expansion above the anchored row.
+    await page.evaluate(()=>document.querySelector('#preview [data-line="1"]').style.height='1300px');
+    await seen(row,'tr');
+    await page.evaluate(()=>document.querySelector('#preview [data-line="1"]').style.height='');
+    await seen(row,'tr');
+    await post({command:'syncScroll',mode:'top',line:heading});
+    await seen(heading,'h3');
+    const afterHeading=await top();
+    await post({command:'syncScroll',mode:'cursor',line:row});
+    await seen(row,'tr');
+    assert.ok(await top()<afterHeading,'cursor inside previous table must bring actual row into view');
+    const alreadyVisible=await top();
+    await post({command:'syncScroll',mode:'cursor',line:row});
+    await page.waitForTimeout(60);
+    assert.equal(await top(),alreadyVisible,'cursor inside viewport must not jump');
+    await post({command:'syncScroll',mode:'cursor',line:block+3});
+    await seen(block,'.mermaid-block');
+    await post({command:'syncScroll',mode:'cursor',line:list});
+    await seen(list,'li');
+    // Consecutive top-line events must place exact (nested) table rows at the viewport top.
+    for(let l=row-6;l<=row+6;l++){
+      await post({command:'syncScroll',mode:'top',line:l});
+      await page.waitForFunction(line=>{
+        const row=document.querySelector('#preview tr[data-line="'+line+'"]');
+        return row&&Math.abs(row.getBoundingClientRect().top-document.querySelector('#preview').getBoundingClientRect().top-24)<3;
+      },l);
+    }
+    await page.evaluate(()=>window.messages=[]);
+    await page.locator('#preview').hover();
+    // Hover alone must not transfer ownership or echo programmatic scrolling.
+    await post({command:'syncScroll',mode:'top',line:row-5});
+    await page.waitForTimeout(100);
+    assert.equal(await page.evaluate(()=>window.messages.filter(m=>m.command==='scrollEditorToLine').length),0);
+    // Actual wheel input immediately takes control; intermediate events reach the host.
+    await page.mouse.wheel(0,120);
+    await page.waitForTimeout(75);
+    await page.mouse.wheel(0,140);
+    await page.waitForTimeout(75);
+    await page.mouse.wheel(0,110);
+    await page.waitForTimeout(75);
+    const reverse=await page.evaluate(()=>window.messages.filter(m=>m.command==='scrollEditorToLine').map(m=>m.line));
+    assert.ok(reverse.length>=2,JSON.stringify(reverse));
+    assert.ok(reverse.every((l,i)=>!i||l>=reverse[i-1]),JSON.stringify(reverse));
+    await page.locator('#scrollSyncCheckbox').uncheck();
+    const disabledTop=await top();
+    await post({command:'syncScroll',mode:'cursor',line:0});
+    await page.waitForTimeout(100);
+    assert.equal(await top(),disabledTop);
+    await page.locator('#scrollSyncCheckbox').check();
+    await post({command:'syncScroll',mode:'cursor',line:0});
+    await seen(0,'h1');
+    console.log('PASS: cursor/table/list anchors, code range, continuous scrolling, ownership, no echo, sync toggle');
     assert.deepEqual(errors,[]);
     console.log('PASS: Chromium real DOM, strict Mermaid flowchart + sequence diagram, blocked directive, injection, TOC, toolbar, viewer resize and zoom');
   } catch(e) {console.error(e); if(browser){ const pages=browser.contexts().flatMap(c=>c.pages()); if(pages[0])console.log(await pages[0].locator('#preview').innerText().catch(()=>''));}process.exitCode=1;}

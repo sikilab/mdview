@@ -20,6 +20,22 @@ let activeScrollSyncSource: ScrollSyncSource = 'editor';
 // 正在编辑的标志，编辑时不触发滚动同步
 let isEditing = false;
 let editingTimeout: NodeJS.Timeout | undefined;
+let visibleSyncTimer: NodeJS.Timeout | undefined;
+let pendingTopLine: number | undefined;
+let lastCursorSyncAt = 0;
+
+function cancelVisibleSync() {
+    if (visibleSyncTimer) clearTimeout(visibleSyncTimer);
+    visibleSyncTimer = undefined;
+    pendingTopLine = undefined;
+}
+
+function syncEditorCursor(editor: vscode.TextEditor) {
+    cancelVisibleSync();
+    lastCursorSyncAt = Date.now();
+    setActiveScrollSyncSource('editor');
+    currentPanel?.webview.postMessage({ command: 'syncScroll', line: editor.selection.active.line, mode: 'cursor' });
+}
 let contextExtensionUri: vscode.Uri;
 
 export function activate(context: vscode.ExtensionContext) {
@@ -65,13 +81,13 @@ export function activate(context: vscode.ExtensionContext) {
         if (currentPanel && e.document === currentDocument) {
             // 设置编辑标志，防止输入时触发滚动同步
             isEditing = true;
-            setActiveScrollSyncSource('editor');
+            cancelVisibleSync();
             if (editingTimeout) {
                 clearTimeout(editingTimeout);
             }
             editingTimeout = setTimeout(() => {
                 isEditing = false;
-            }, 500);
+            }, 120);
             
             updatePreview(e.document, currentPanel);
         }
@@ -79,7 +95,9 @@ export function activate(context: vscode.ExtensionContext) {
 
     // 监听活动编辑器变化
     const onEditorChange = vscode.window.onDidChangeActiveTextEditor((editor) => {
-        if (editor && editor.document.languageId === 'markdown') {
+        if (editor && editor.document.languageId === 'markdown' && editor !== currentEditor) {
+            cancelVisibleSync();
+            clearEditorSyncLock();
             currentEditor = editor;
             currentDocument = editor.document;
             if (currentPanel) {
@@ -87,47 +105,39 @@ export function activate(context: vscode.ExtensionContext) {
                     enableScripts: true,
                     localResourceRoots: getWebviewLocalResourceRoots(editor.document)
                 };
-                updatePreview(editor.document, currentPanel);
+                setActiveScrollSyncSource('editor');
+                updatePreview(editor.document, currentPanel, editor.selection.active.line);
             }
         }
     });
 
-    // 监听编辑器可见区域变化（滚动时），使用防抖避免频繁触发
-    let scrollSyncTimeout: NodeJS.Timeout | undefined;
-    let lastVisibleLine = -1;
-    
-    const onVisibleRangeChange = vscode.window.onDidChangeTextEditorVisibleRanges((e) => {
-        // 如果是从预览区同步过来的滚动，跳过
-        if (isSyncingEditorFromPreview) {
-            return;
-        }
-        // 如果滚动同步被禁用，跳过
-        if (!scrollSyncEnabled) {
-            return;
-        }
-        // 如果正在编辑，跳过（避免输入时视图跳动）
-        if (isEditing) {
-            return;
-        }
-        if (currentPanel && e.textEditor.document === currentDocument) {
+    // Cursor moves and scrolling are distinct: a click/selection must reveal its
+    // actual source line, even when the editor's visible range did not change.
+    const onSelectionChange = vscode.window.onDidChangeTextEditorSelection(e => {
+        if (!currentPanel || !scrollSyncEnabled || e.textEditor !== currentEditor || e.textEditor.document !== currentDocument) return;
+        if (activeScrollSyncSource === 'preview' && e.kind === undefined && vscode.window.activeTextEditor !== currentEditor) return;
+        if (isSyncingEditorFromPreview && e.kind !== vscode.TextEditorSelectionChangeKind.Mouse && e.kind !== vscode.TextEditorSelectionChangeKind.Keyboard) return;
+        if (e.kind === vscode.TextEditorSelectionChangeKind.Mouse || e.kind === vscode.TextEditorSelectionChangeKind.Keyboard) clearEditorSyncLock();
+        syncEditorCursor(e.textEditor);
+    });
+
+    // Throttle rather than debounce: send intermediate positions during a wheel gesture.
+    const onVisibleRangeChange = vscode.window.onDidChangeTextEditorVisibleRanges(e => {
+        if (!currentPanel || !scrollSyncEnabled || isSyncingEditorFromPreview || isEditing ||
+            e.textEditor !== currentEditor || e.textEditor.document !== currentDocument || !e.visibleRanges.length) return;
+        // Keyboard navigation can emit a visible-range event shortly after selection.
+        if (Date.now() - lastCursorSyncAt < 100) return;
+        pendingTopLine = e.visibleRanges[0].start.line;
+        if (visibleSyncTimer) return;
+        const editor = e.textEditor;
+        visibleSyncTimer = setTimeout(() => {
+            const line = pendingTopLine;
+            cancelVisibleSync();
+            if (line === undefined || !currentPanel || !scrollSyncEnabled || isSyncingEditorFromPreview ||
+                isEditing || editor !== currentEditor || editor.document !== currentDocument || Date.now() - lastCursorSyncAt < 100) return;
             setActiveScrollSyncSource('editor');
-            if (e.visibleRanges.length > 0) {
-                const topLine = e.visibleRanges[0].start.line;
-                // 只要顶部可见行发生变化就同步，保证编辑区小幅滚动时预览区也能跟随
-                if (topLine !== lastVisibleLine) {
-                    lastVisibleLine = topLine;
-                    // 防抖：降低滚动事件频率，同时保持跟手
-                    if (scrollSyncTimeout) {
-                        clearTimeout(scrollSyncTimeout);
-                    }
-                    scrollSyncTimeout = setTimeout(() => {
-                        if (currentPanel && e.textEditor.document === currentDocument && !isSyncingEditorFromPreview) {
-                            currentPanel.webview.postMessage({ command: 'syncScroll', line: topLine });
-                        }
-                    }, 80);
-                }
-            }
-        }
+            currentPanel.webview.postMessage({ command: 'syncScroll', line, mode: 'top' });
+        }, 32);
     });
 
     context.subscriptions.push(
@@ -136,14 +146,18 @@ export function activate(context: vscode.ExtensionContext) {
         insertImageFromFileCommand,
         onDocumentChange,
         onEditorChange,
+        onSelectionChange,
         onVisibleRangeChange
     );
 }
 
 function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.TextDocument) {
     const column = vscode.ViewColumn.Beside;
+    cancelVisibleSync();
+    clearEditorSyncLock();
     currentDocument = document;
     currentEditor = vscode.window.activeTextEditor;
+    const initialLine = currentEditor?.selection.active.line;
 
     if (currentPanel) {
         currentPanel.webview.options = {
@@ -151,7 +165,8 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
             localResourceRoots: getWebviewLocalResourceRoots(document)
         };
         currentPanel.reveal(column);
-        updatePreview(document, currentPanel);
+        setActiveScrollSyncSource('editor');
+        updatePreview(document, currentPanel, initialLine);
         return;
     }
 
@@ -172,6 +187,7 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
         currentDocument = undefined;
         currentEditor = undefined;
         clearEditorSyncLock();
+        cancelVisibleSync();
         clearActiveScrollSyncSource();
         isFirstLoad = true;
     }, null, context.subscriptions);
@@ -181,11 +197,12 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
         async (message) => {
             if (!currentDocument || !validPreviewMessage(message, currentDocument.lineCount)) return;
             if (message.command === 'scrollToLine') {
-                const editor = vscode.window.activeTextEditor;
+                const editor = currentEditor;
                 if (editor && currentDocument && editor.document === currentDocument) {
                     const line = message.line;
                     const range = new vscode.Range(line, 0, line, 0);
                     // 使用InCenterIfOutsideViewport让标题显示在可视区上半部分
+                    cancelVisibleSync();
                     lockEditorSyncFromPreview();
                     editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
                     editor.selection = new vscode.Selection(line, 0, line, 0);
@@ -195,7 +212,7 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
                 if (!scrollSyncEnabled) {
                     return;
                 }
-                if (isEditing || activeScrollSyncSource !== 'preview') {
+                if (activeScrollSyncSource !== 'preview') {
                     return;
                 }
                 if (currentEditor && currentDocument && currentEditor.document === currentDocument) {
@@ -252,8 +269,11 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
             } else if (message.command === 'setScrollSync') {
                 // 设置滚动同步状态
                 scrollSyncEnabled = message.enabled;
+                cancelVisibleSync();
+                if (scrollSyncEnabled && currentEditor?.document === currentDocument) syncEditorCursor(currentEditor);
             } else if (message.command === 'setScrollSyncSource') {
                 if (message.source === 'editor' || message.source === 'preview') {
+                    if (message.source === 'preview') cancelVisibleSync();
                     setActiveScrollSyncSource(message.source);
                 }
             }
@@ -262,7 +282,7 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
         context.subscriptions
     );
 
-    updatePreview(document, currentPanel);
+    updatePreview(document, currentPanel, initialLine);
 }
 
 function getWebviewLocalResourceRoots(document: vscode.TextDocument): vscode.Uri[] {
@@ -292,7 +312,7 @@ function lockEditorSyncFromPreview() {
     editorSyncLockTimeout = setTimeout(() => {
         isSyncingEditorFromPreview = false;
         editorSyncLockTimeout = undefined;
-    }, 450);
+    }, 100);
 }
 
 function clearEditorSyncLock() {
@@ -305,9 +325,6 @@ function clearEditorSyncLock() {
 
 function setActiveScrollSyncSource(source: ScrollSyncSource) {
     activeScrollSyncSource = source;
-    if (source === 'editor') {
-        currentPanel?.webview.postMessage({ command: 'setScrollSyncSource', source });
-    }
 }
 
 function clearActiveScrollSyncSource() {
@@ -316,26 +333,27 @@ function clearActiveScrollSyncSource() {
 
 let isFirstLoad = true;
 
-function updatePreview(document: vscode.TextDocument, panel: vscode.WebviewPanel) {
+function updatePreview(document: vscode.TextDocument, panel: vscode.WebviewPanel, initialLine?: number) {
     const content = document.getText();
-    updatePreviewWithContent(content, document, panel);
+    updatePreviewWithContent(content, document, panel, initialLine);
 }
 
-function updatePreviewWithContent(content: string, document: vscode.TextDocument, panel: vscode.WebviewPanel) {
+function updatePreviewWithContent(content: string, document: vscode.TextDocument, panel: vscode.WebviewPanel, initialLine?: number) {
     const { html, toc, imageTargets } = parseMarkdown(content, document, panel.webview);
     previewImageSnapshot = { document, version: document.version, targets: imageTargets };
     const docDir = path.dirname(document.uri.fsPath);
     
     if (isFirstLoad) {
         // 首次加载，设置完整 HTML
-        panel.webview.html = getWebviewContent(html, toc, panel.webview, contextExtensionUri);
+        panel.webview.html = getWebviewContent(html, toc, panel.webview, contextExtensionUri, initialLine, scrollSyncEnabled);
         isFirstLoad = false;
     } else {
         // 增量更新，只更新内容部分，保持滚动位置
         panel.webview.postMessage({ 
             command: 'updatePreviewContent', 
             html: html,
-            toc: toc
+            toc: toc,
+            initialLine
         });
     }
 }
@@ -370,6 +388,12 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
             return id;
         };
 
+        // A fenced block immediately after a table must not be rendered before it.
+        if (inTable && line.trim().startsWith('```')) {
+            inTable = false;
+            html += tableHtml + '</tbody></table>\n';
+            tableHtml = '';
+        }
         // 检测代码块
         if (line.trim().startsWith('```')) {
             if (!inCodeBlock) {
@@ -381,9 +405,9 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
                 inCodeBlock = false;
                 const source = codeBlockLines.join('\n');
                 if (codeBlockLanguage === 'mermaid') {
-                    html += createMermaidBlockHtml(source, codeBlockStartLine);
+                    html += createMermaidBlockHtml(source, codeBlockStartLine, i);
                 } else {
-                    html += `<pre data-line="${codeBlockStartLine}"><code class="language-${escapeHtml(codeBlockLanguage)}">${escapeHtml(source)}\n</code></pre>\n`;
+                    html += `<pre data-line="${codeBlockStartLine}" data-line-end="${i}"><code class="language-${escapeHtml(codeBlockLanguage)}">${escapeHtml(source)}\n</code></pre>\n`;
                 }
             }
             continue;
@@ -420,13 +444,13 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
             const isHeader = i + 1 < lines.length && /^\|[\s\-:|]+\|$/.test(lines[i + 1].trim());
             
             if (isHeader) {
-                tableHtml += '<thead><tr>';
+                tableHtml += `<thead><tr data-line="${i}" data-line-end="${i + 1}">`;
                 cells.forEach(cell => {
                     tableHtml += `<th>${parseInlineMarkdown(cell.text, docDir, webview, roots, locateImage, cell.offset)}</th>`;
                 });
                 tableHtml += '</tr></thead>\n<tbody>\n';
             } else {
-                tableHtml += '<tr>';
+                tableHtml += `<tr data-line="${i}">`;
                 cells.forEach(cell => {
                     tableHtml += `<td>${parseInlineMarkdown(cell.text, docDir, webview, roots, locateImage, cell.offset)}</td>`;
                 });
@@ -462,28 +486,30 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
 
         // 解析无序列表
         if (lines[i].match(/^[-*+]\s+/)) {
-            line = '<li>' + line.replace(/^[-*+]\s+/, '').replace(/^<[^>]+>[-*+]\s+/, '') + '</li>';
+            line = `<li data-line="${i}">` + line.replace(/^[-*+]\s+/, '').replace(/^<[^>]+>[-*+]\s+/, '') + '</li>';
         }
 
         // 解析有序列表
         if (lines[i].match(/^\d+\.\s+/)) {
-            line = '<li>' + line.replace(/^\d+\.\s+/, '').replace(/^<[^>]+>\d+\.\s+/, '') + '</li>';
+            line = `<li data-line="${i}">` + line.replace(/^\d+\.\s+/, '').replace(/^<[^>]+>\d+\.\s+/, '') + '</li>';
         }
 
         // 解析引用
         if (lines[i].startsWith('>')) {
             const quoteContent = line.replace(/^&gt;\s*/, '');
-            line = '<blockquote>' + quoteContent + '</blockquote>';
+            line = `<blockquote data-line="${i}">` + quoteContent + '</blockquote>';
         }
 
         // 解析分割线
         if (lines[i].match(/^[-*_]{3,}$/)) {
-            line = '<hr>';
+            line = `<hr data-line="${i}">`;
         }
 
         // 空行转为段落
         if (lines[i].trim() === '') {
             html += '<br>\n';
+        } else if (/^<(?:li|blockquote|hr) data-line=/.test(line)) {
+            html += line + '\n';
         } else {
             html += `<p data-line="${i}">${line}</p>\n`;
         }
@@ -498,14 +524,14 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
     // 未闭合代码块仍按源码展示，避免正在输入时内容消失。
     if (inCodeBlock) {
         const source = codeBlockLines.join('\n');
-        html += `<pre data-line="${codeBlockStartLine}"><code class="language-${escapeHtml(codeBlockLanguage)}">${escapeHtml(source)}</code></pre>\n`;
+        html += `<pre data-line="${codeBlockStartLine}" data-line-end="${lines.length - 1}"><code class="language-${escapeHtml(codeBlockLanguage)}">${escapeHtml(source)}</code></pre>\n`;
     }
 
     return { html, toc, imageTargets };
 }
 
-function createMermaidBlockHtml(source: string, line: number): string {
-    return `<div class="mermaid-block mermaid-block-loading" data-line="${line}">
+function createMermaidBlockHtml(source: string, line: number, end: number): string {
+    return `<div class="mermaid-block mermaid-block-loading" data-line="${line}" data-line-end="${end}">
         <div class="mermaid-block-toolbar">
             <div class="mermaid-mode-switch" aria-label="Mermaid 显示模式">
                 <button type="button" class="is-active" data-mermaid-mode="diagram">图表</button>
@@ -577,7 +603,7 @@ function generateTocHtml(toc: TocItem[]): string {
     return html;
 }
 
-function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview, extensionUri: vscode.Uri): string {
+function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview, extensionUri: vscode.Uri, initialLine?: number, syncEnabled = true): string {
     const tocHtml = generateTocHtml(toc);
     // 通过 .js 入口加载 mermaid：VS Code 1.70 的 webview 对 .mjs 返回 application/unknown，模块脚本无法执行
     const mermaidUri = webview.asWebviewUri(vscode.Uri.joinPath(extensionUri, 'media', 'mermaid-entry.js'));
@@ -1080,7 +1106,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 </div>
             </details>
             <label class="sync-checkbox-wrapper">
-                <input type="checkbox" id="scrollSyncCheckbox" checked>
+                <input type="checkbox" id="scrollSyncCheckbox" ${syncEnabled ? 'checked' : ''}>
                 <span>滚动同步</span>
             </label>
         </div>
@@ -1139,13 +1165,14 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
     <script nonce="${nonce}">
         const vscode = acquireVsCodeApi();
         let tocData = ${tocJson};
-        let scrollSyncEnabled = true;
+        let scrollSyncEnabled = ${syncEnabled};
         let isSyncingPreviewFromEditor = false;
         let previewSyncUnlockTimer = undefined;
-        let lastPreviewSyncedLine = -1;
+        let requestedAnchor = null;
         let lastEditorSyncedLine = -1;
         let activeScrollSyncSource = 'editor';
-        let suppressPreviewDrivenEditorSyncUntil = 0;
+        let scrollSyncTimeout;
+        let layoutFrame;
         
         const previewDiv = document.getElementById('preview');
         let mermaidRenderSequence = 0;
@@ -1364,6 +1391,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 block.replaceWith(copy);
             });
             initializeMermaidBlocks();
+            observePreviewLayout();
         }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
         window.addEventListener('mdview-mermaid-ready', initializeMermaidBlocks);
         document.getElementById('mermaidZoomOut').addEventListener('click', () => zoomMermaidViewer(-0.2));
@@ -1569,34 +1597,32 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
 
         function lockPreviewSyncFromEditor() {
             isSyncingPreviewFromEditor = true;
+            clearTimeout(scrollSyncTimeout);
+            scrollSyncTimeout = undefined;
             clearTimeout(previewSyncUnlockTimer);
-            previewSyncUnlockTimer = setTimeout(() => {
-                isSyncingPreviewFromEditor = false;
-            }, 500);
+            previewSyncUnlockTimer = setTimeout(() => { isSyncingPreviewFromEditor = false; }, 60);
         }
 
         function setScrollSyncSource(source) {
             if (source !== 'editor' && source !== 'preview') return;
             if (activeScrollSyncSource === source) return;
             activeScrollSyncSource = source;
+            lastEditorSyncedLine = -1;
             vscode.postMessage({ command: 'setScrollSyncSource', source: source });
         }
 
-        function suppressPreviewDrivenEditorSync(duration) {
-            suppressPreviewDrivenEditorSyncUntil = Date.now() + duration;
-            clearTimeout(scrollSyncTimeout);
-        }
-
-        function keepPreviewSyncLockedUntilScrollSettles() {
+        function beginPreviewInteraction() {
+            requestedAnchor = null;
+            isSyncingPreviewFromEditor = false;
             clearTimeout(previewSyncUnlockTimer);
-            previewSyncUnlockTimer = setTimeout(() => {
-                isSyncingPreviewFromEditor = false;
-            }, 300);
+            setScrollSyncSource('preview');
         }
 
-        // 切换滚动同步
         function toggleScrollSync(enabled) {
             scrollSyncEnabled = enabled;
+            requestedAnchor = null;
+            clearTimeout(scrollSyncTimeout);
+            scrollSyncTimeout = undefined;
             vscode.postMessage({ command: 'setScrollSync', enabled: enabled });
         }
 
@@ -1808,106 +1834,65 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         });
 
         function scrollToLine(line) {
-            const element = document.querySelector('#preview [data-line="' + line + '"]');
+            requestedAnchor = null;
+            setScrollSyncSource('editor');
+            syncScrollToLine(line, 'top');
+            const element = findSourceElement(line);
             if (element) {
-                // 获取预览容器
-                const container = document.getElementById('preview');
-                // 计算元素相对于容器的位置，让标题显示在可视区上半部分（约1/4处）
-                const containerHeight = container.clientHeight;
-                const elementTop = element.offsetTop;
-                const scrollTarget = elementTop - containerHeight * 0.2;
-                container.scrollTo({
-                    top: Math.max(0, scrollTarget),
-                    behavior: 'smooth'
-                });
                 element.classList.add('highlight');
-                setTimeout(() => element.classList.remove('highlight'), 2000);
+                setTimeout(() => element.classList.remove('highlight'), 1000);
             }
-            // 同步编辑器滚动
             vscode.postMessage({ command: 'scrollToLine', line: line });
         }
 
-        // 点击标题时同步到编辑器
-        document.querySelectorAll('.heading').forEach(heading => {
-            heading.addEventListener('click', () => {
-                const line = parseInt(heading.getAttribute('data-line'));
-                scrollToLine(line);
-            });
+        // Delegate so headings keep working after content refresh.
+        previewDiv.addEventListener('click', event => {
+            const heading = event.target.closest('.heading');
+            if (heading) scrollToLine(Number(heading.dataset.line));
         });
 
-        // 监听预览区滚动，同步到编辑器
-        let scrollSyncTimeout;
-        previewDiv.addEventListener('pointerenter', () => {
-            setScrollSyncSource('preview');
-        });
-        previewDiv.addEventListener('pointerdown', () => {
-            setScrollSyncSource('preview');
-        });
-        previewDiv.addEventListener('wheel', () => {
-            setScrollSyncSource('preview');
-        }, { passive: true });
-        previewDiv.addEventListener('touchstart', () => {
-            setScrollSyncSource('preview');
-        }, { passive: true });
-        previewDiv.addEventListener('focusin', () => {
-            setScrollSyncSource('preview');
+        previewDiv.addEventListener('pointerdown', beginPreviewInteraction);
+        previewDiv.addEventListener('wheel', beginPreviewInteraction, { passive: true });
+        previewDiv.addEventListener('touchstart', beginPreviewInteraction, { passive: true });
+        previewDiv.addEventListener('keydown', event => {
+            if (['ArrowUp', 'ArrowDown', 'PageUp', 'PageDown', 'Home', 'End', ' '].includes(event.key)) beginPreviewInteraction();
         });
         previewDiv.addEventListener('scroll', () => {
-            if (!scrollSyncEnabled) return;
-            if (Date.now() < suppressPreviewDrivenEditorSyncUntil || activeScrollSyncSource !== 'preview') {
-                clearTimeout(scrollSyncTimeout);
-                if (isSyncingPreviewFromEditor) {
-                    keepPreviewSyncLockedUntilScrollSettles();
-                }
-                return;
-            }
-            if (isSyncingPreviewFromEditor) {
-                clearTimeout(scrollSyncTimeout);
-                keepPreviewSyncLockedUntilScrollSettles();
-                return;
-            }
-            setScrollSyncSource('preview');
-            clearTimeout(scrollSyncTimeout);
+            if (!scrollSyncEnabled || isSyncingPreviewFromEditor || activeScrollSyncSource !== 'preview' || scrollSyncTimeout) return;
             scrollSyncTimeout = setTimeout(() => {
-                if (!scrollSyncEnabled) return;
-                if (Date.now() < suppressPreviewDrivenEditorSyncUntil || activeScrollSyncSource !== 'preview') return;
-                if (isSyncingPreviewFromEditor) return;
-                // 找到当前可见区域顶部附近的元素
-                const elements = previewDiv.querySelectorAll('[data-line]');
-                const scrollTop = previewDiv.scrollTop;
-                let closestElement = null;
-                let closestDistance = Infinity;
-                
-                elements.forEach(el => {
-                    const distance = Math.abs(el.offsetTop - scrollTop - 50);
-                    if (distance < closestDistance) {
-                        closestDistance = distance;
-                        closestElement = el;
-                    }
+                scrollSyncTimeout = undefined;
+                if (!scrollSyncEnabled || isSyncingPreviewFromEditor || activeScrollSyncSource !== 'preview') return;
+                const top = previewDiv.getBoundingClientRect().top + 24;
+                let closest = null;
+                let distance = Infinity;
+                sourceElements().forEach(el => {
+                    const rect = el.getBoundingClientRect();
+                    if (!rect.height) return;
+                    const d = top < rect.top ? rect.top - top : top > rect.bottom ? top - rect.bottom : 0;
+                    if (d < distance) { closest = el; distance = d; }
                 });
-                
-                if (closestElement) {
-                    const line = parseInt(closestElement.getAttribute('data-line'));
-                    if (!Number.isNaN(line) && line !== lastEditorSyncedLine) {
+                if (closest) {
+                    const start = Number(closest.dataset.line);
+                    const end = Number(closest.dataset.lineEnd ?? start);
+                    const rect = closest.getBoundingClientRect();
+                    const fraction = end > start && !closest.matches('tr') ? Math.max(0, Math.min(1, (top - rect.top) / Math.max(1, rect.height))) : 0;
+                    const line = Math.min(end, start + Math.floor(fraction * (end - start + 1)));
+                    if (line !== lastEditorSyncedLine) {
                         lastEditorSyncedLine = line;
                         vscode.postMessage({ command: 'scrollEditorToLine', line: line });
                     }
                 }
-            }, 80);
+            }, 32);
         });
 
         // 监听来自扩展的消息
         window.addEventListener('message', event => {
             const message = event.data;
             if (message.command === 'syncScroll') {
-                // 从 VS Code 编辑器同步滚动位置
-                if (scrollSyncEnabled) {
+                if (scrollSyncEnabled && Number.isInteger(message.line)) {
                     setScrollSyncSource('editor');
-                    const line = message.line;
-                    if (line !== lastPreviewSyncedLine) {
-                        lastPreviewSyncedLine = line;
-                        syncScrollToLine(line);
-                    }
+                    requestedAnchor = { line: message.line, mode: message.mode === 'cursor' ? 'cursor' : 'top' };
+                    syncScrollToLine(requestedAnchor.line, requestedAnchor.mode);
                 }
             } else if (message.command === 'scrollToInsertedImage') {
                 // 滚动到新插入的图片位置
@@ -1926,13 +1911,13 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                                 }
                             }
                         });
-                        targetImg.scrollIntoView({ behavior: 'smooth', block: 'center' });
+                        requestedAnchor = null;
+                        lockPreviewSyncFromEditor();
+                        targetImg.scrollIntoView({ behavior: 'auto', block: 'center' });
                     }
                 }, 200);
             } else if (message.command === 'updatePreviewContent') {
                 // 增量更新预览内容，保持滚动位置
-                setScrollSyncSource('editor');
-                suppressPreviewDrivenEditorSync(900);
                 lockPreviewSyncFromEditor();
                 const scrollTop = previewDiv.scrollTop;
                 previewDiv.innerHTML = message.html;
@@ -1948,13 +1933,12 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 // 重新绑定图片点击事件
                 initImageClickHandlers();
                 initializeMermaidBlocks();
-            } else if (message.command === 'setScrollSyncSource') {
-                if (message.source === 'editor' || message.source === 'preview') {
-                    activeScrollSyncSource = message.source;
-                    if (message.source === 'editor') {
-                        suppressPreviewDrivenEditorSync(700);
-                    }
+                observePreviewLayout();
+                if (Number.isInteger(message.initialLine)) {
+                    setScrollSyncSource('editor');
+                    requestedAnchor = scrollSyncEnabled ? { line: message.initialLine, mode: 'cursor' } : null;
                 }
+                scheduleAnchorCorrection();
             }
         });
 
@@ -2006,31 +1990,65 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
         }
 
-        // 滚动同步函数 - 找到最近的有 data-line 属性的元素
-        function syncScrollToLine(targetLine) {
-            const container = document.getElementById('preview');
-            const elements = container.querySelectorAll('[data-line]');
-            let closestElement = null;
-            let closestDistance = Infinity;
-            
-            elements.forEach(el => {
-                const elLine = parseInt(el.getAttribute('data-line'));
-                const distance = Math.abs(elLine - targetLine);
-                if (distance < closestDistance) {
-                    closestDistance = distance;
-                    closestElement = el;
+        function sourceElements() {
+            return previewDiv.querySelectorAll('[data-line]');
+        }
+
+        function findSourceElement(line) {
+            let previous = null;
+            for (const el of sourceElements()) {
+                const start = Number(el.dataset.line);
+                const end = el.dataset.lineEnd === undefined ? start : Number(el.dataset.lineEnd);
+                if (line >= start && line <= end) return el;
+                if (start > line) return previous || el;
+                previous = el;
+            }
+            return previous;
+        }
+
+        function syncScrollToLine(line, mode) {
+            const element = findSourceElement(line);
+            if (!element) return;
+            // Client rectangles account for the toolbar, scroll container offset, and
+            // nested table rows; offsetTop does not share the container coordinate system.
+            const viewport = previewDiv.getBoundingClientRect();
+            const rect = element.getBoundingClientRect();
+            const top = rect.top - viewport.top;
+            const bottom = rect.bottom - viewport.top;
+            const h = previewDiv.clientHeight;
+            if (mode === 'cursor' && ((top >= 8 && bottom <= h - 8) ||
+                (rect.height > h - 16 && bottom > 24 && top < h - 24))) return;
+            const margin = mode === 'cursor' ? Math.max(16, (h - Math.min(rect.height, h)) * 0.35) : 24;
+            const start = Number(element.dataset.line);
+            const end = Number(element.dataset.lineEnd ?? start);
+            const fraction = mode === 'top' && end > start && !element.matches('tr') ? Math.max(0, Math.min(1, (line - start) / (end - start + 1))) : 0;
+            const destination = Math.max(0, Math.min(previewDiv.scrollHeight - h, previewDiv.scrollTop + top + fraction * rect.height - margin));
+            if (Math.abs(previewDiv.scrollTop - destination) < 1) return;
+            lockPreviewSyncFromEditor();
+            previewDiv.scrollTo({ top: destination, behavior: 'auto' });
+        }
+
+        // Images and Mermaid can change height after the initial scroll. Maintain
+        // the logical source anchor, but never override a user's preview gesture.
+        function scheduleAnchorCorrection() {
+            if (layoutFrame) return;
+            layoutFrame = requestAnimationFrame(() => {
+                layoutFrame = undefined;
+                if (scrollSyncEnabled && activeScrollSyncSource === 'editor' && requestedAnchor) {
+                    syncScrollToLine(requestedAnchor.line, requestedAnchor.mode);
                 }
             });
-            
-            if (closestElement) {
-                const elementTop = closestElement.offsetTop;
-                lastEditorSyncedLine = targetLine;
-                lockPreviewSyncFromEditor();
-                container.scrollTo({
-                    top: elementTop - 50,
-                    behavior: 'auto'
-                });
-            }
+        }
+        const layoutObserver = new ResizeObserver(scheduleAnchorCorrection);
+        function observePreviewLayout() {
+            layoutObserver.disconnect();
+            layoutObserver.observe(previewDiv);
+            for (const child of previewDiv.children) layoutObserver.observe(child);
+        }
+        observePreviewLayout();
+        if (scrollSyncEnabled && ${JSON.stringify(initialLine ?? null)} !== null) {
+            requestedAnchor = { line: ${JSON.stringify(initialLine ?? null)}, mode: 'cursor' };
+            scheduleAnchorCorrection();
         }
     </script>
 </body>

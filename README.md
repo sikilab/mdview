@@ -16,7 +16,7 @@ MD View 是一款适用于 VS Code 和 Cursor 的 Markdown 预览插件，支持
 - 点击目录项可以快速定位到对应标题。
 - 编辑文档时实时刷新预览。
 - 编辑区与预览区支持双向滚动同步。
-- 滚动同步会以当前鼠标或焦点所在侧为基准；编辑输入时，预览刷新不会反向拖动编辑区。
+- 左侧光标移动时定位对应内容；已在可视区内则不重复跳转。手动滚动任意一侧时另一侧连续跟随，表格行、列表和代码块均能定位；图片及图表加载后的高度变化自动校正位置。
 
 #### Mermaid 图表预览
 
@@ -102,7 +102,7 @@ MD View is a Markdown preview extension for VS Code and Cursor with table-of-con
 - Jumps to a heading when you select an item in the table of contents.
 - Refreshes the preview while you edit the document.
 - Synchronizes scrolling in both directions between the editor and preview.
-- Uses the side under the pointer or focus as the scroll source, so preview refreshes will not drag the editor while you type.
+- Cursor movements reveal the corresponding preview content only when needed. Manual scrolling synchronizes continuously in both directions, including table rows, lists and code blocks; asynchronous layout changes preserve the source anchor.
 
 #### Mermaid Diagram Preview
 

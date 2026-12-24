@@ -1,5 +1,12 @@
 # 更新日志 / Change Log
 
+## 0.0.15 local acceptance test (not released)
+
+- Reveal the actual editor selection in the preview, without jumping when already visible.
+- Source-line anchors for table rows, lists, quotes and fenced code/Mermaid ranges.
+- Continuous throttled bidirectional scroll synchronization with explicit gesture ownership and shorter feedback locks; correct anchor after asynchronous layout changes.
+- Regression tests for cursor positioning, scrolling direction, layout shifts and sync toggle.
+
 ## 0.0.14 local acceptance test (not released)
 
 - Direct HTTPS image insertion, no mandatory preview step.
