@@ -203,11 +203,14 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
                 if (editor && currentDocument && editor.document === currentDocument) {
                     const line = message.line;
                     const range = new vscode.Range(line, 0, line, 0);
-                    // 使用InCenterIfOutsideViewport让标题显示在可视区上半部分
+                    // Explicit preview navigation moves the cursor, even when automatic
+                    // scroll sync is off. Keep focus in the preview for reading/copying.
                     cancelVisibleSync();
+                    lastCursorSyncAt = Date.now();
+                    setActiveScrollSyncSource('editor');
                     lockEditorSyncFromPreview();
-                    editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
                     editor.selection = new vscode.Selection(line, 0, line, 0);
+                    editor.revealRange(range, vscode.TextEditorRevealType.InCenterIfOutsideViewport);
                 }
             } else if (message.command === 'scrollEditorToLine') {
                 // 预览区滚动时同步编辑器位置
@@ -1857,18 +1860,40 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             }
         });
 
-        function scrollToLine(line) {
+        function navigateToSource(line, revealPreview = false) {
+            if (!Number.isInteger(line) || line < 0) return;
             requestedAnchor = null;
             setScrollSyncSource('editor');
-            syncScrollToLine(line, 'top');
+            lockPreviewSyncFromEditor();
+            // A click within an already visible content block should never shift it.
+            // Only the separate table-of-contents action needs to scroll the preview.
+            if (revealPreview) syncScrollToLine(line, 'top');
             setCursorHighlight(line);
             vscode.postMessage({ command: 'scrollToLine', line: line });
         }
 
-        // Delegate so headings keep working after content refresh.
+        function scrollToLine(line) {
+            navigateToSource(line, true);
+        }
+
+        // Delegation also handles content inserted by incremental refresh.
+        let previewPointerOrigin = null;
+        previewDiv.addEventListener('pointerdown', event => {
+            previewPointerOrigin = { x: event.clientX, y: event.clientY };
+        });
+        previewDiv.addEventListener('pointercancel', () => { previewPointerOrigin = null; });
         previewDiv.addEventListener('click', event => {
-            const heading = event.target.closest('.heading');
-            if (heading) scrollToLine(Number(heading.dataset.line));
+            const origin = previewPointerOrigin;
+            previewPointerOrigin = null;
+            if (event.defaultPrevented || event.button !== 0 || event.ctrlKey || event.metaKey || event.altKey || event.shiftKey) return;
+            if (!(event.target instanceof Element)) return;
+            if (origin && Math.hypot(event.clientX - origin.x, event.clientY - origin.y) > 5) return;
+            const selection = window.getSelection();
+            if (selection && !selection.isCollapsed && (previewDiv.contains(selection.anchorNode) || previewDiv.contains(selection.focusNode))) return;
+            // Preserve interactive content (links, image viewer/resize, Mermaid controls).
+            if (event.target.closest('a, button, input, textarea, select, summary, label, img, .image-resizable, .mermaid-block, [contenteditable]')) return;
+            const block = event.target.closest('p[data-line], li[data-line], blockquote[data-line], tr[data-line], .heading[data-line]');
+            if (block && previewDiv.contains(block)) navigateToSource(Number(block.dataset.line));
         });
 
         previewDiv.addEventListener('pointerdown', beginPreviewInteraction);

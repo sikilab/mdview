@@ -44,5 +44,16 @@ const moves=()=>messages.filter(m=>m.command==='syncScroll');
  assert.equal(moves().length,disabledCount);
  await inbound({command:'setScrollSync',enabled:true});assert.equal(moves().at(-1).line,100);
  changed({document:doc});assert.equal(messages.filter(m=>m.command==='updatePreviewContent').at(-1).cursorLine,100);
+ // The webview can have focus (no active text editor) while its remembered editor
+ // is navigated. Explicit clicks still work with automatic scrolling disabled.
+ vscode.window.activeTextEditor=undefined;
+ await inbound({command:'setScrollSync',enabled:false});
+ await inbound({command:'scrollToLine',line:137});
+ assert.equal(editor.revealed,137);assert.equal(editor.selection.active.line,137);
+ await inbound({command:'scrollToLine',line:99999});assert.equal(editor.selection.active.line,137);
+ const afterClick=moves().length;
+ selection({textEditor:editor,kind:undefined});
+ await sleep(130);assert.equal(moves().length,afterClick);
+ console.log('PASS: reverse click updates remembered editor selection without focus or sync feedback');
  console.log('PASS: mocked extension host selection, throttling, feedback prevention, same-editor focus, toggle');
 })().catch(e=>{console.error(e);process.exitCode=1;});

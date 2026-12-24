@@ -1,5 +1,11 @@
 # 更新日志 / Change Log
 
+## 0.0.17 local acceptance test (not released)
+
+- Reverse click-to-source navigation for preview paragraphs, headings, list items, quotes and exact table rows.
+- Preserve preview scroll and focus; move the editor cursor only for explicit clicks. Text selection, links, image resizing/viewers and Mermaid controls remain independent.
+- Works with automatic scroll sync disabled. Browser and mocked host regression tests cover navigation, interaction exclusions and no feedback.
+
 ## 0.0.16 local acceptance test (not released)
 
 - Persistent, theme-aware preview highlighting for the actual cursor's paragraph, heading, list item, table row, or code/diagram block.

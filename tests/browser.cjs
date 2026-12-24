@@ -189,9 +189,14 @@ const server=http.createServer((req,res)=>{
     await page.mouse.up();
     assert.ok(await page.evaluate(id=>window.messages.some(m=>m.command==='resizeImage'&&m.id===id&&m.width===168),localId));
     assert.equal(Math.round((await local.boundingBox()).height),168);
+    const beforeImageNavigation=await page.evaluate(()=>window.messages.filter(m=>m.command==='scrollToLine').length);
     await first.click();
     await page.locator('#imageModal.active').waitFor();
+    assert.equal(await page.evaluate(()=>window.messages.filter(m=>m.command==='scrollToLine').length),beforeImageNavigation);
     await page.locator('.image-modal-close').click();
+    await page.evaluate(()=>document.addEventListener('click',e=>{if(e.target.closest('#preview a'))e.preventDefault();},{once:true}));
+    await page.locator('#preview a').first().click();
+    assert.equal(await page.evaluate(()=>window.messages.filter(m=>m.command==='scrollToLine').length),beforeImageNavigation);
     await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===2);
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='insertImageAtCursor')&&window.messages.some(m=>m.command==='insertImageFromFileAtCursor')));
     await page.locator('.mermaid-open-button').first().click();
@@ -253,6 +258,42 @@ const server=http.createServer((req,res)=>{
     await seen(row,'tr');
     await page.evaluate(()=>document.querySelector('#preview [data-line="1"]').style.height='');
     await seen(row,'tr');
+    // Explicit preview clicks reverse-navigate the source without moving the preview.
+    const sourceClicks=()=>page.evaluate(()=>window.messages.filter(m=>m.command==='scrollToLine'));
+    const clickRow=page.locator('#preview tr[data-line="'+(row+1)+'"] td').nth(1);
+    await clickRow.scrollIntoViewIfNeeded();
+    const beforeRowClick=await top();
+    const beforeRowCount=(await sourceClicks()).length;
+    await clickRow.click();
+    await waitActive(row+1,'tr');
+    assert.equal((await sourceClicks()).length,beforeRowCount+1);
+    assert.equal((await sourceClicks()).at(-1).line,row+1);
+    assert.equal(await top(),beforeRowClick,'preview must not jump on content click');
+    await post({command:'syncScroll',mode:'cursor',line:12});
+    await waitActive(12,'p');
+    const paragraph=page.locator('#preview p[data-line="13"]');
+    await paragraph.scrollIntoViewIfNeeded();
+    const beforeParagraphClick=await top();
+    await paragraph.click();
+    await waitActive(13,'p');
+    assert.equal((await sourceClicks()).at(-1).line,13);
+    assert.equal(await top(),beforeParagraphClick);
+    // Selecting text by dragging must not navigate the source.
+    const textRect=await paragraph.evaluate(el=>{const r=document.createRange();r.selectNodeContents(el);const b=r.getBoundingClientRect();return {x:b.x,y:b.y,w:b.width,h:b.height};});
+    const beforeDrag=(await sourceClicks()).length;
+    await page.mouse.move(textRect.x+1,textRect.y+textRect.h/2);
+    await page.mouse.down();
+    await page.mouse.move(textRect.x+textRect.w-1,textRect.y+textRect.h/2,{steps:8});
+    await page.mouse.up();
+    assert.ok(await page.evaluate(()=>window.getSelection().toString().length>0));
+    assert.equal((await sourceClicks()).length,beforeDrag);
+    await page.evaluate(()=>window.getSelection().removeAllRanges());
+    await paragraph.click({modifiers:['Shift']});
+    assert.equal((await sourceClicks()).length,beforeDrag);
+    await page.evaluate(()=>window.getSelection().removeAllRanges());
+    // Return to the row before existing automatic-scroll assertions.
+    await post({command:'syncScroll',mode:'cursor',line:row});
+    await waitActive(row,'tr');
     await post({command:'syncScroll',mode:'top',line:heading});
     await seen(heading,'h3');
     await waitActive(row,'tr'); // Wheel sync must not move the highlight away from cursor.
@@ -309,10 +350,18 @@ const server=http.createServer((req,res)=>{
     await page.waitForTimeout(100);
     assert.equal(await top(),disabledTop);
     await waitActive(0,'h1');
+    // Explicit reverse navigation remains available while auto-sync is disabled.
+    await page.locator('#preview tr[data-line="'+row+'"] td').first().scrollIntoViewIfNeeded();
+    const disabledClickTop=await top();
+    await page.locator('#preview tr[data-line="'+row+'"] td').first().click();
+    await waitActive(row,'tr');
+    assert.equal((await sourceClicks()).at(-1).line,row);
+    assert.equal(await top(),disabledClickTop);
     await page.locator('#scrollSyncCheckbox').check();
     await post({command:'syncScroll',mode:'cursor',line:0});
     await seen(0,'h1');
     await waitActive(0,'h1');
+    console.log('PASS: reverse click navigation, precise row/paragraph, text selection and interactive exclusions');
     console.log('PASS: persistent cursor highlight, exact table row, dark/light, refresh, scroll-disabled mode');
     console.log('PASS: cursor/table/list anchors, code range, continuous scrolling, ownership, no echo, sync toggle');
     assert.deepEqual(errors,[]);
