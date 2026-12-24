@@ -45,7 +45,7 @@ MD View 是一款适用于 VS Code 和 Cursor 的 Markdown 预览插件，支持
 
 1. 将截图或图片复制到剪贴板。
 2. 将光标放到 Markdown 编辑器中的目标位置。
-3. 使用 Windows/Linux 快捷键 `Ctrl+Shift+Alt+V`、macOS 快捷键 `Cmd+Shift+Alt+V`，或点击预览工具栏中的“粘贴图片”。
+3. 使用 Windows 快捷键 `Ctrl+Shift+Alt+V`、macOS 快捷键 `Cmd+Shift+Alt+V`，或点击预览工具栏“插入图片 → 粘贴剪贴板图片”。需使用本地已保存的文档；Linux 暂不支持图片剪贴板。
 4. 图片会保存为 `images/image-<时间戳>.png`，并自动插入 Markdown 引用。
 
 #### 插入本机图片
@@ -53,6 +53,11 @@ MD View 是一款适用于 VS Code 和 Cursor 的 Markdown 预览插件，支持
 1. 将 Markdown 文件保存到本地，并把光标放到目标位置。
 2. 执行“MD View: 插入图片”，或点击预览工具栏中的“插入图片”。
 3. 在文件选择器中选择一张或多张图片；插件会按选择顺序逐行插入。
+
+#### 标记文字与网络图片
+
+- 在 Markdown 编辑器中选中同一行内文字，点击预览工具栏的加粗、斜体、删除线、标红、高亮或链接按钮；也可手写 `<red>标红</red>`、`==高亮==`、`~~删除线~~`。
+- “插入图片 → 插入网络图片”，输入 HTTPS 图片地址，点击预览后确认插入。图片直接由预览访问原始地址，不上传至服务器。
 
 ### 📁 图片目录结构
 
@@ -125,7 +130,7 @@ MD View is a Markdown preview extension for VS Code and Cursor with table-of-con
 
 1. Copy a screenshot or image to the clipboard.
 2. Place the cursor at the target position in the Markdown editor.
-3. Press `Ctrl+Shift+Alt+V` on Windows/Linux or `Cmd+Shift+Alt+V` on macOS, or click “Paste Image” in the preview toolbar.
+3. Press `Ctrl+Shift+Alt+V` on Windows or `Cmd+Shift+Alt+V` on macOS, or choose “Insert Image → Paste Clipboard Image” in the preview toolbar. Requires a saved local document; Linux image clipboard is not supported.
 4. The image is saved as `images/image-<timestamp>.png`, and its Markdown reference is inserted automatically.
 
 #### Insert Local Images
@@ -133,6 +138,11 @@ MD View is a Markdown preview extension for VS Code and Cursor with table-of-con
 1. Save the Markdown file locally and place the cursor at the target position.
 2. Run “MD View: Insert Image” / “MD View: 插入图片”, or click the insert-image button in the preview toolbar.
 3. Select one or more images. They are inserted one per line in selection order.
+
+#### Text formatting and network images
+
+- Select text within one line in the Markdown editor and use the preview toolbar, or write `<red>red</red>`, `==highlight==`, or `~~strike~~`.
+- Choose “Insert Image → Network Image”, enter an HTTPS image URL, preview, and confirm. The preview retrieves the image directly from its original host rather than uploading it.
 
 ### 📁 Image Directory Structure
 

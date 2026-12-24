@@ -40,3 +40,47 @@ test('webview protocol accepts only bounded typed actions', () => {
   assert.equal(validPreviewMessage({command:'scrollToLine',line:9},10),true);
   assert.equal(validPreviewMessage({command:'setScrollSync',enabled:true},10),true);
 });
+
+test('red tag, legacy red span and strike render without swallowing characters', () => {
+  assert.equal(renderInline('前<red>标红文字</red>后 ~~删除线~~ <span style="color:red">旧标记</span>', () => ''),
+    '前<span class="md-red">标红文字</span>后 <s>删除线</s> <span class="md-red">旧标记</span>');
+  assert.ok(!renderInline('<red onclick="alert(1)">x</red>', ()=>'').includes('<red'));
+  assert.ok(!renderInline('<red><script>alert(1)</script></red>', ()=>'').includes('<script'));
+});
+test('formatting and images validate host messages and construct safe Markdown', () => {
+  const {formatSelectedText,markdownImageUrl} = require('../out/previewSecurity');
+  assert.equal(formatSelectedText('标红','red'),'<red>标红</red>');
+  assert.equal(formatSelectedText('<red>标红</red>','red'),'标红');
+  assert.equal(formatSelectedText('两\n行','red'),undefined);
+  assert.equal(formatSelectedText('a','__proto__'),undefined);
+  assert.equal(formatSelectedText('文字','strike'),'~~文字~~');
+  assert.equal(markdownImageUrl('https://example.com/a(b).png?q=1'),'![image](<https://example.com/a(b).png?q=1>)');
+  assert.equal(renderInline(markdownImageUrl('https://example.com/a(b).png'), x=>x),'<img src="https://example.com/a(b).png" alt="image" referrerpolicy="no-referrer" style="max-width:100%;">');
+  for(const url of ['file:///private/foo','https://x:y@example.com/a','javascript:x','http://example.com/x']) {
+    assert.equal(markdownImageUrl(url),undefined);
+    assert.equal(validPreviewMessage({command:'insertNetworkImage',url},10),false);
+  }
+  assert.equal(validPreviewMessage({command:'formatSelection',format:'red'},10),true);
+  assert.equal(validPreviewMessage({command:'formatSelection',format:'arbitrary'},10),false);
+});
+test('macOS and Windows clipboard command arguments are separate from the script', () => {
+  const { clipboardInvocation, isPngFile } = require('../out/clipboardImage');
+  const vm = require('node:vm');
+  const mac = clipboardInvocation('darwin', '/tmp/a\'b.png');
+  assert.equal(mac.executable,'/usr/bin/osascript');
+  assert.equal(mac.args.at(-1),"/tmp/a'b.png");
+  assert.ok(!mac.args[3].includes("/tmp/a'b.png"));
+  new vm.Script(mac.args[3]); // syntax, not AppKit runtime
+  const win = clipboardInvocation('win32', "C:\\a'b.png");
+  assert.equal(win.env.MDVIEW_CLIPBOARD_OUTPUT,"C:\\a'b.png");
+  assert.ok(!win.args.at(-1).includes("C:\\a'b.png"));
+  assert.equal(clipboardInvocation('linux'),undefined);
+  const temp = fs.mkdtempSync(path.join(os.tmpdir(),'mdview-png-'));
+  try {
+    const file = path.join(temp,'a.png');
+    fs.writeFileSync(file,Buffer.concat([Buffer.from([137,80,78,71,13,10,26,10]),Buffer.alloc(24)]));
+    assert.equal(isPngFile(file),true);
+    fs.writeFileSync(file,'not png');
+    assert.equal(isPngFile(file),false);
+  } finally {fs.rmSync(temp,{recursive:true,force:true});}
+});

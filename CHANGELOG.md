@@ -1,5 +1,13 @@
 # 更新日志 / Change Log
 
+## 0.0.12 local acceptance test (not released)
+
+- Support for `<red>…</red>`, strike, and selection formatting buttons.
+- Native macOS PNG/TIFF clipboard handling, shared Windows clipboard flow.
+- Unified local/clipboard/network image menu with explicit HTTPS preview.
+- Matched dark/light Mermaid palettes, live theme changes, compact ELK layout and legible edge labels.
+- Maintains PR #1 security restrictions and contributor history. Desktop clipboard remains to be verified on actual OS.
+
 ## PR #1 security test (not released)
 
 - Retains the original fengweiyu commit and Mermaid 10.9.8 compatibility target.

@@ -2,7 +2,8 @@ import * as vscode from 'vscode';
 import * as path from 'path';
 import * as fs from 'fs';
 import { randomBytes } from 'crypto';
-import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage } from './previewSecurity';
+import { escapeHtml, renderInline, resolveLocalImage, safeExternalUrl, validPreviewMessage, markdownImageUrl, formatSelectedText } from './previewSecurity';
+import { readClipboardImage, isPngFile } from './clipboardImage';
 
 let currentPanel: vscode.WebviewPanel | undefined = undefined;
 let currentDocument: vscode.TextDocument | undefined = undefined;
@@ -222,6 +223,15 @@ function openPreviewPanel(context: vscode.ExtensionContext, document: vscode.Tex
                 } else {
                     vscode.window.showWarningMessage('请先在编辑器中点击光标位置');
                 }
+            } else if (message.command === 'formatSelection') {
+                const editor = currentEditor, doc = currentDocument;
+                if (editor && doc && editor.document === doc) await applySelectionFormat(editor, message.format);
+            } else if (message.command === 'insertNetworkImage') {
+                const editor = currentEditor, doc = currentDocument;
+                const markdown = markdownImageUrl(message.url);
+                if (editor && doc && editor.document === doc && markdown) {
+                    await insertMarkdownAtCursorAndRefreshPreview(editor, doc, markdown);
+                }
             } else if (message.command === 'setScrollSync') {
                 // 设置滚动同步状态
                 scrollSyncEnabled = message.enabled;
@@ -407,9 +417,9 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
             if (text) {
                 // 目录只显示1-4级标题
                 if (level <= 4) {
-                    toc.push({ level, text, line: i });
+                    toc.push({ level, text: text.replace(/<\/?(?:red|mark)>/gi, ''), line: i });
                 }
-                html += `<h${level} id="line-${i}" class="heading" data-line="${i}">${escapeHtml(text)}</h${level}>\n`;
+                html += `<h${level} id="line-${i}" class="heading" data-line="${i}">${parseInlineMarkdown(text, docDir, webview, roots)}</h${level}>\n`;
                 continue;
             }
         }
@@ -643,7 +653,8 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             padding: 8px 16px;
             border-bottom: 1px solid var(--vscode-panel-border);
             display: flex;
-            gap: 8px;
+            gap: 6px;
+            flex-wrap: wrap;
             align-items: center;
             background: var(--vscode-editor-background);
         }
@@ -663,6 +674,28 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             background: var(--vscode-button-background);
             color: var(--vscode-button-foreground);
         }
+        .format-group { display: flex; gap: 3px; align-items: center; }
+        .toolbar .format-group button { min-width: 29px; padding: 5px 7px; }
+        .md-red, .toolbar .format-red { color: #b91c1c; font-weight: 500; }
+        body:not(.vscode-light):not(.vscode-high-contrast-light) .md-red,
+        body:not(.vscode-light):not(.vscode-high-contrast-light) .toolbar .format-red { color: #fca5a5; }
+        .preview-content mark { background: #fef08a; color: #713f12; border-radius: 2px; padding: 0 2px; }
+        .image-menu { position: relative; }
+        .image-menu summary { padding: 6px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 4px; cursor: pointer; font-size: 12px; }
+        .image-menu[open] summary { background: var(--vscode-button-secondaryBackground); }
+        .image-menu-items { position: absolute; left: 0; top: calc(100% + 4px); z-index: 20; display: grid; gap: 2px; padding: 4px; min-width: 155px; background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); border: 1px solid var(--vscode-panel-border); border-radius: 6px; box-shadow: 0 4px 14px #0003; }
+        .image-menu-items button { text-align: left; white-space: nowrap; }
+        .network-image-dialog { position: fixed; inset: 0; z-index: 1200; align-items: center; justify-content: center; background: #0007; padding: 14px; }
+        .network-image-dialog:not([hidden]) { display: flex; }
+        .network-image-panel { background: var(--vscode-editorWidget-background, var(--vscode-editor-background)); color: var(--vscode-editor-foreground); padding: 18px; border: 1px solid var(--vscode-panel-border); border-radius: 8px; width: min(420px, 100%); max-height: 90vh; overflow: auto; display: grid; gap: 12px; }
+        .network-image-panel h3 { font-size: 15px; }
+        .network-image-panel input { width: 100%; padding: 8px; color: var(--vscode-input-foreground); background: var(--vscode-input-background); border: 1px solid var(--vscode-input-border, var(--vscode-panel-border)); border-radius: 4px; }
+        .network-image-actions { display: flex; gap: 8px; justify-content: flex-end; }
+        .network-image-actions button { padding: 7px 11px; cursor: pointer; border-radius: 4px; color: var(--vscode-button-secondaryForeground); background: var(--vscode-button-secondaryBackground); border: 1px solid var(--vscode-panel-border); }
+        .network-image-actions button:disabled { opacity: .45; cursor: default; }
+        .network-image-actions #networkImageConfirm { color: var(--vscode-button-foreground); background: var(--vscode-button-background); }
+        #networkImagePreview { max-width: 100%; max-height: 220px; object-fit: contain; justify-self: center; }
+        #networkImageStatus { font-size: 12px; color: var(--vscode-descriptionForeground); }
         .content-area {
             flex: 1;
             overflow: hidden;
@@ -796,13 +829,23 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         .image-modal-close:hover {
             opacity: 1;
         }
+        body {
+            --md-diagram-bg: #17212f; --md-diagram-toolbar: #202c3d; --md-diagram-border: #3b4b60;
+            --md-diagram-text: #e2e8f0; --md-diagram-muted: #b7c5d8; --md-diagram-hover: #30425b;
+            --md-diagram-active: #8bb4ff; --md-diagram-active-text: #142338;
+        }
+        body.vscode-light, body.vscode-high-contrast-light {
+            --md-diagram-bg: #ffffff; --md-diagram-toolbar: #f5f7fb; --md-diagram-border: #d7e0ed;
+            --md-diagram-text: #22324b; --md-diagram-muted: #475569; --md-diagram-hover: #e4ebf7;
+            --md-diagram-active: #1633bb; --md-diagram-active-text: #ffffff;
+        }
         .mermaid-block {
             margin: 24px 0;
             overflow: hidden;
-            border: 1px solid var(--vscode-panel-border);
+            border: 1px solid var(--md-diagram-border);
             border-radius: 8px;
-            background: #fff;
-            color: #0f172a;
+            background: var(--md-diagram-bg);
+            color: var(--md-diagram-text);
         }
         .mermaid-block-toolbar, .mermaid-viewer-toolbar {
             display: flex;
@@ -811,39 +854,39 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             justify-content: space-between;
             gap: 8px;
             padding: 8px 12px;
-            border-bottom: 1px solid #e2e8f0;
-            background: #f8fafc;
+            border-bottom: 1px solid var(--md-diagram-border);
+            background: var(--md-diagram-toolbar);
         }
-        .mermaid-mode-switch { display: inline-flex; padding: 2px; border: 1px solid #e2e8f0; border-radius: 6px; background: #fff; }
+        .mermaid-mode-switch { display: inline-flex; padding: 2px; border: 1px solid var(--md-diagram-border); border-radius: 6px; background: var(--md-diagram-bg); }
         .mermaid-mode-switch button, .mermaid-open-button, .mermaid-viewer-toolbar button {
             padding: 5px 10px;
             border: 1px solid transparent;
             border-radius: 5px;
             background: transparent;
-            color: #475569;
+            color: var(--md-diagram-muted);
             font-size: 12px;
             cursor: pointer;
         }
-        .mermaid-mode-switch button:hover, .mermaid-open-button:hover, .mermaid-viewer-toolbar button:hover { background: #f1f5f9; color: #0f172a; }
-        .mermaid-mode-switch button.is-active { background: #0f172a; color: #fff; }
-        .mermaid-open-button, .mermaid-viewer-toolbar button { border-color: #cbd5e1; background: #fff; }
-        .mermaid-diagram-preview { display: block; width: 100%; min-height: 120px; padding: 16px; overflow: auto; border: 0; background: #fff; text-align: left; cursor: zoom-in; }
+        .mermaid-mode-switch button:hover, .mermaid-open-button:hover, .mermaid-viewer-toolbar button:hover { background: var(--md-diagram-hover); color: var(--md-diagram-text); }
+        .mermaid-mode-switch button.is-active { background: var(--md-diagram-active); color: var(--md-diagram-active-text); }
+        .mermaid-open-button, .mermaid-viewer-toolbar button { border-color: var(--md-diagram-border); background: var(--md-diagram-bg); }
+        .mermaid-diagram-preview { display: block; width: 100%; min-height: 120px; padding: 16px; overflow: auto; border: 0; background: var(--md-diagram-bg); text-align: left; cursor: zoom-in; }
         .mermaid-diagram-preview > span { display: block; min-height: 88px; text-align: center; }
         .mermaid-block-loading .mermaid-diagram-preview > span { display: flex; align-items: center; justify-content: center; }
         .mermaid-diagram-preview svg {
             display: block;
             width: auto;
             max-width: 100%;
-            max-height: 480px;
+            max-height: none;
             height: auto;
             margin: 0 auto;
         }
-        /* 时序图：贴合卡片宽度、高度随图（去掉 480px 高度上限，避免缩小后两侧大片留白） */
-        .mermaid-block-sequence .mermaid-diagram-preview svg {
-            width: 100% !important;
-            max-width: 100% !important;
-            max-height: none;
+        .mermaid-block svg .node rect, .mermaid-viewer-content svg .node rect { rx: 5px; ry: 5px; }
+        .mermaid-block svg .edgeLabel text, .mermaid-block svg .edgeLabel tspan,
+        .mermaid-viewer-content svg .edgeLabel text, .mermaid-viewer-content svg .edgeLabel tspan {
+            paint-order: stroke fill; stroke: var(--md-diagram-bg); stroke-width: 5px; stroke-linejoin: round;
         }
+        .mermaid-block svg .edgeLabel rect, .mermaid-viewer-content svg .edgeLabel rect { fill: var(--md-diagram-bg); opacity: 1; }
         .mermaid-source {
             display: none;
             max-height: 520px;
@@ -854,15 +897,15 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         }
         .mermaid-block.show-source .mermaid-diagram-preview { display: none; }
         .mermaid-block.show-source .mermaid-source { display: block; }
-        .mermaid-block-error .mermaid-diagram-preview { cursor: default; color: #b91c1c; white-space: pre-wrap; }
+        .mermaid-block-error .mermaid-diagram-preview { cursor: default; color: var(--vscode-errorForeground, var(--md-diagram-text)); white-space: pre-wrap; }
         .mermaid-viewer { display: none; position: fixed; inset: 0; z-index: 1100; align-items: center; justify-content: center; padding: 16px; background: rgba(0, 0, 0, .58); }
         .mermaid-viewer.active { display: flex; }
-        .mermaid-viewer-dialog { position: fixed; display: flex; width: 1120px; height: 760px; overflow: hidden; flex-direction: column; border-radius: 12px; background: #fff; box-shadow: 0 24px 80px rgba(0,0,0,.35); }
-        .mermaid-viewer-title strong { display: block; color: #0f172a; font-size: 14px; }
-        .mermaid-viewer-title span { display: block; color: #64748b; font-size: 12px; }
+        .mermaid-viewer-dialog { position: fixed; display: flex; width: 1120px; height: 760px; overflow: hidden; flex-direction: column; border-radius: 12px; background: var(--md-diagram-bg); box-shadow: 0 24px 80px rgba(0,0,0,.35); }
+        .mermaid-viewer-title strong { display: block; color: var(--md-diagram-text); font-size: 14px; }
+        .mermaid-viewer-title span { display: block; color: var(--md-diagram-muted); font-size: 12px; }
         .mermaid-viewer-actions { display: flex; align-items: center; gap: 8px; }
-        .mermaid-viewer-scale { min-width: 54px; color: #475569; text-align: center; font-size: 13px; }
-        .mermaid-viewer-canvas { flex: 1; min-height: 0; overflow: hidden; background: #f1f5f9; cursor: grab; touch-action: none; }
+        .mermaid-viewer-scale { min-width: 54px; color: var(--md-diagram-text); text-align: center; font-size: 13px; }
+        .mermaid-viewer-canvas { flex: 1; min-height: 0; overflow: hidden; background: var(--md-diagram-toolbar); cursor: grab; touch-action: none; }
         .mermaid-viewer-canvas.is-dragging { cursor: grabbing; }
         .mermaid-viewer-toolbar { cursor: move; user-select: none; }
         .mermaid-viewer-toolbar.is-dragging { cursor: grabbing; }
@@ -878,7 +921,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         .resize-sw { bottom: 0; left: 0; width: 12px; height: 12px; cursor: nesw-resize; }
         .resize-se { bottom: 0; right: 0; width: 16px; height: 16px; cursor: nwse-resize; }
         .resize-se::after { content: ''; position: absolute; right: 4px; bottom: 4px; width: 8px; height: 8px; border-right: 2px solid #94a3b8; border-bottom: 2px solid #94a3b8; border-bottom-right-radius: 3px; opacity: .7; }
-        .mermaid-viewer-content { display: flex; min-width: 100%; min-height: 100%; align-items: center; justify-content: center; padding: 10px; transform-origin: center; background: #fff; }
+        .mermaid-viewer-content { display: flex; min-width: 100%; min-height: 100%; align-items: center; justify-content: center; padding: 10px; transform-origin: center; background: var(--md-diagram-bg); }
         .mermaid-viewer-content svg { width: auto; max-width: none; max-height: none; height: auto; }
         a {
             color: var(--vscode-textLink-foreground);
@@ -962,15 +1005,26 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
     </div>
     <div class="main-area">
         <div class="toolbar">
-            <button id="insertImageBtn">📷 粘贴图片</button>
-            <button id="insertImageFromFileBtn">🖼 插入图片</button>
+            <div class="format-group" aria-label="选中文本后设置格式">
+                <button type="button" data-format="bold" title="加粗（在编辑器中选中文本）"><strong>B</strong></button>
+                <button type="button" data-format="italic" title="斜体"><i>I</i></button>
+                <button type="button" data-format="strike" title="删除线"><s>S</s></button>
+                <button type="button" data-format="red" class="format-red" title="标红">A</button>
+                <button type="button" data-format="mark" title="高亮">荧光</button>
+                <button type="button" data-format="link" title="插入链接">链接</button>
+            </div>
+            <details class="image-menu" id="imageMenu">
+                <summary>插入图片</summary>
+                <div class="image-menu-items">
+                    <button type="button" id="insertImageBtn">粘贴剪贴板图片</button>
+                    <button type="button" id="insertImageFromFileBtn">选择本地图片</button>
+                    <button type="button" id="insertNetworkImageBtn">插入网络图片</button>
+                </div>
+            </details>
             <label class="sync-checkbox-wrapper">
                 <input type="checkbox" id="scrollSyncCheckbox" checked>
                 <span>滚动同步</span>
             </label>
-            <span style="margin-left: auto; font-size: 12px; color: var(--vscode-descriptionForeground);">
-                粘贴剪贴板｜本机选图插入
-            </span>
         </div>
         <div class="content-area">
             <div class="preview-content" id="preview">
@@ -982,6 +1036,20 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
     <div class="image-modal" id="imageModal">
         <span class="image-modal-close">&times;</span>
         <img id="modalImage" src="" alt="">
+    </div>
+    <div class="network-image-dialog" id="networkImageDialog" role="dialog" aria-modal="true" aria-labelledby="networkImageTitle" hidden>
+        <div class="network-image-panel">
+            <h3 id="networkImageTitle">插入网络图片</h3>
+            <label for="networkImageUrl">HTTPS 图片地址</label>
+            <input type="url" id="networkImageUrl" placeholder="https://..." autocomplete="off" maxlength="4096">
+            <div id="networkImageStatus" role="status">输入地址后点击预览，将访问该图片服务器。</div>
+            <img id="networkImagePreview" alt="网络图片预览" referrerpolicy="no-referrer" hidden>
+            <div class="network-image-actions">
+                <button type="button" id="networkImageCancel">取消</button>
+                <button type="button" id="networkImageLoad">预览</button>
+                <button type="button" id="networkImageConfirm" disabled>插入</button>
+            </div>
+        </div>
     </div>
     <div class="mermaid-viewer" id="mermaidViewer">
         <div class="mermaid-viewer-dialog" id="mermaidViewerDialog">
@@ -1098,8 +1166,31 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         // 渲染后按自然宽度写入内联尺寸并重设 width 属性触发重新布局；applyMaxWidth 为 false 时保留原有 max-width（查看器需要自然尺寸）
         function stabilizeSvgSizing(svg, applyMaxWidth) {
             if (!svg) return;
+            // Measure actual visible ELK elements in SVG coordinates, not phantom group origins.
+            // Keep the generated viewBox for other diagram types and provide padding for markers.
+            const elements = Array.from(svg.querySelectorAll('g.nodes > *, g.edges > *, g.edgeLabels > *, g.subgraphs > *'));
+            if (svg.querySelector('g.nodes > .node') && elements.length) {
+                try {
+                    const transform = svg.getScreenCTM().inverse();
+                    const points = [];
+                    elements.forEach(el => {
+                        const rect = el.getBoundingClientRect();
+                        if ((rect.width || rect.height) && getComputedStyle(el).visibility !== 'hidden') {
+                            points.push(new DOMPoint(rect.left, rect.top).matrixTransform(transform));
+                            points.push(new DOMPoint(rect.right, rect.bottom).matrixTransform(transform));
+                        }
+                    });
+                    if (points.length) {
+                        const left = Math.min(...points.map(p => p.x)) - 18;
+                        const top = Math.min(...points.map(p => p.y)) - 18;
+                        const right = Math.max(...points.map(p => p.x)) + 18;
+                        const bottom = Math.max(...points.map(p => p.y)) + 18;
+                        if ([left,top,right,bottom].every(Number.isFinite) && right > left && bottom > top) svg.setAttribute('viewBox', [left, top, right-left, bottom-top].join(' '));
+                    }
+                } catch { /* Keep original viewBox on older browser engines. */ }
+            }
             const box = svg.viewBox && svg.viewBox.baseVal;
-            const naturalWidth = parseFloat(svg.style.maxWidth) || (box && box.width) || 0;
+            const naturalWidth = (box && box.width) || parseFloat(svg.style.maxWidth) || 0;
             if (naturalWidth > 0) {
                 if (applyMaxWidth) {
                     svg.style.maxWidth = '100%';
@@ -1125,47 +1216,36 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         function initializeMermaidBlocks() {
             const mermaid = window.mdViewMermaid;
             if (!mermaid) return;
-            const isLight = document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
-            // layout 配置项与 ELK 外置包同为 mermaid 11+ 引入；mermaid 10 通过 flowchart.defaultRenderer 使用内置 ELK
+            const isLight = isLightTheme();
+            const palette = isLight
+                ? { bg: '#ffffff', text: '#22324b', muted: '#475569', fill: '#eaf0ff', border: '#8da2d9', line: '#526988', secondary: '#edf5f1', tertiary: '#f7f4e8', note: '#fff3d6', noteText: '#714a15' }
+                : { bg: '#17212f', text: '#e4edf9', muted: '#c9d6e7', fill: '#2c405e', border: '#6e91c6', line: '#a8bddb', secondary: '#283d35', tertiary: '#3c394b', note: '#514326', noteText: '#ffdf9b' };
             const mermaidConfig = {
-                startOnLoad: false,
-                securityLevel: 'strict',
+                startOnLoad: false, securityLevel: 'strict',
                 secure: ['secure', 'securityLevel', 'startOnLoad', 'maxTextSize', 'maxEdges', 'suppressErrorRendering', 'htmlLabels'],
-                htmlLabels: false,
-                maxTextSize: 50000,
-                maxEdges: 500,
-                suppressErrorRendering: true,
-                theme: isLight ? 'default' : 'dark',
+                htmlLabels: false, maxTextSize: 50000, maxEdges: 500, suppressErrorRendering: true,
+                theme: 'base',
                 themeVariables: {
-                    edgeLabelBackground: isLight ? '#ffffff' : '#0f172a',
-                    lineColor: isLight ? '#334155' : '#cbd5e1'
+                    darkMode: !isLight, background: palette.bg, mainBkg: palette.fill,
+                    primaryColor: palette.fill, primaryTextColor: palette.text, primaryBorderColor: palette.border,
+                    secondaryColor: palette.secondary, secondaryTextColor: palette.text,
+                    tertiaryColor: palette.tertiary, tertiaryTextColor: palette.text,
+                    textColor: palette.text, lineColor: palette.line, defaultLinkColor: palette.line,
+                    edgeLabelBackground: palette.bg, clusterBkg: palette.bg, clusterBorder: palette.border,
+                    actorBkg: palette.fill, actorBorder: palette.border, actorTextColor: palette.text,
+                    actorLineColor: palette.line, signalColor: palette.line, signalTextColor: palette.text,
+                    labelBoxBkgColor: palette.fill, labelBoxBorderColor: palette.border, labelTextColor: palette.text,
+                    loopTextColor: palette.text, noteBkgColor: palette.note, noteTextColor: palette.noteText,
+                    noteBorderColor: palette.border, activationBkgColor: palette.secondary,
+                    activationBorderColor: palette.border, fontSize: '15px',
+                    fontFamily: '-apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif'
                 },
-                // 时序图外边距默认左右 50 / 上下 10，大幅缩小以减少留白
-                sequence: {
-                    diagramMarginX: 12.5,
-                    diagramMarginY: 5
-                },
-                flowchart: {
-                    defaultRenderer: 'elk',
-                    htmlLabels: false,
-                    curve: 'linear',
-                    diagramPadding: 20,
-                    nodeSpacing: 90,
-                    rankSpacing: 130,
-                    wrappingWidth: 160
-                }
+                sequence: { diagramMarginX: 16, diagramMarginY: 10, actorMargin: 40, messageMargin: 28 },
+                flowchart: { defaultRenderer: 'elk', htmlLabels: false, curve: 'linear', diagramPadding: 12, nodeSpacing: 40, rankSpacing: 55, wrappingWidth: 180 }
             };
-            // subgraph 分组框默认由节点主色 mainBkg（淡紫）派生出紫色底色，统一改为透明底 + 中性描边：
-            // dagre 渲染器读 clusterBkg/clusterBorder，ELK 渲染器按嵌套层级读 surface0~4 / surfacePeer0~4
-            const neutralBorder = isLight ? '#cbd5e1' : '#475569';
-            mermaidConfig.themeVariables.clusterBkg = 'transparent';
-            mermaidConfig.themeVariables.clusterBorder = neutralBorder;
             for (let level = 0; level < 5; level++) {
-                mermaidConfig.themeVariables['surface' + level] = 'transparent';
-                mermaidConfig.themeVariables['surfacePeer' + level] = neutralBorder;
-            }
-            if (typeof mermaid.registerLayoutLoaders === 'function') {
-                mermaidConfig.layout = 'elk';
+                mermaidConfig.themeVariables['surface' + level] = palette.bg;
+                mermaidConfig.themeVariables['surfacePeer' + level] = palette.border;
             }
             mermaid.initialize(mermaidConfig);
 
@@ -1210,6 +1290,25 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             });
         }
 
+        function isLightTheme() {
+            return document.body.classList.contains('vscode-light') || document.body.classList.contains('vscode-high-contrast-light');
+        }
+        let activeMermaidTheme = isLightTheme();
+        new MutationObserver(() => {
+            const next = isLightTheme();
+            if (next === activeMermaidTheme) return;
+            activeMermaidTheme = next;
+            closeMermaidViewer();
+            previewDiv.querySelectorAll('.mermaid-block').forEach(block => {
+                const copy = block.cloneNode(true);
+                copy.removeAttribute('data-mermaid-ready');
+                copy.classList.remove('mermaid-block-error');
+                copy.classList.add('mermaid-block-loading');
+                copy.querySelector('.mermaid-render-target').textContent = '正在渲染图表...';
+                block.replaceWith(copy);
+            });
+            initializeMermaidBlocks();
+        }).observe(document.body, { attributes: true, attributeFilter: ['class'] });
         window.addEventListener('mdview-mermaid-ready', initializeMermaidBlocks);
         document.getElementById('mermaidZoomOut').addEventListener('click', () => zoomMermaidViewer(-0.2));
         document.getElementById('mermaidZoomIn').addEventListener('click', () => zoomMermaidViewer(0.2));
@@ -1476,8 +1575,61 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             const item = event.target.closest('.toc-item');
             if (item) scrollToLine(Number(item.dataset.line));
         });
-        document.getElementById('insertImageBtn').addEventListener('click', insertImage);
-        document.getElementById('insertImageFromFileBtn').addEventListener('click', insertImageFromFile);
+        const imageMenu = document.getElementById('imageMenu');
+        document.querySelectorAll('[data-format]').forEach(button => button.addEventListener('click', () => vscode.postMessage({ command: 'formatSelection', format: button.dataset.format })));
+        document.getElementById('insertImageBtn').addEventListener('click', () => { imageMenu.open = false; insertImage(); });
+        document.getElementById('insertImageFromFileBtn').addEventListener('click', () => { imageMenu.open = false; insertImageFromFile(); });
+        document.addEventListener('click', event => { if (!imageMenu.contains(event.target)) imageMenu.open = false; });
+        const networkDialog = document.getElementById('networkImageDialog');
+        const networkInput = document.getElementById('networkImageUrl');
+        const networkPreview = document.getElementById('networkImagePreview');
+        const networkStatus = document.getElementById('networkImageStatus');
+        const networkConfirm = document.getElementById('networkImageConfirm');
+        let previewedUrl = '';
+        function resetNetworkPreview() {
+            previewedUrl = '';
+            networkConfirm.disabled = true;
+            networkPreview.hidden = true;
+            networkPreview.removeAttribute('src');
+            networkStatus.textContent = '输入地址后点击预览，将访问该图片服务器。';
+        }
+        function closeNetworkDialog() { networkDialog.hidden = true; resetNetworkPreview(); }
+        function getNetworkUrl() {
+            try {
+                const value = networkInput.value.trim();
+                if (value.length > 4096 || Array.from(value).some(ch => ch.charCodeAt(0) <= 32 || ch.charCodeAt(0) === 127 || ch.charCodeAt(0) === 92)) return '';
+                const url = new URL(value);
+                return url.protocol === 'https:' && !url.username && !url.password ? url.href : '';
+            } catch { return ''; }
+        }
+        document.getElementById('insertNetworkImageBtn').addEventListener('click', () => {
+            imageMenu.open = false; networkInput.value = ''; resetNetworkPreview(); networkDialog.hidden = false; networkInput.focus();
+        });
+        networkInput.addEventListener('input', resetNetworkPreview);
+        document.getElementById('networkImageCancel').addEventListener('click', closeNetworkDialog);
+        networkDialog.addEventListener('click', event => { if (event.target === networkDialog) closeNetworkDialog(); });
+        networkDialog.addEventListener('keydown', event => { if (event.key === 'Escape') { event.stopPropagation(); closeNetworkDialog(); } });
+        document.getElementById('networkImageLoad').addEventListener('click', () => {
+            resetNetworkPreview();
+            const url = getNetworkUrl();
+            if (!url) { networkStatus.textContent = '请输入有效的 HTTPS 图片地址。'; return; }
+            previewedUrl = url;
+            networkStatus.textContent = '正在加载图片…';
+            networkPreview.src = url;
+        });
+        networkPreview.addEventListener('load', () => {
+            if (previewedUrl && previewedUrl === getNetworkUrl() && networkPreview.src === previewedUrl) {
+                networkPreview.hidden = false; networkConfirm.disabled = false; networkStatus.textContent = '预览成功，可插入文档。';
+            }
+        });
+        networkPreview.addEventListener('error', () => {
+            if (previewedUrl) { networkPreview.hidden = true; networkConfirm.disabled = true; networkStatus.textContent = '图片加载失败，请检查地址或访问权限。'; }
+        });
+        networkConfirm.addEventListener('click', () => {
+            if (!networkConfirm.disabled && previewedUrl && previewedUrl === getNetworkUrl()) {
+                vscode.postMessage({ command: 'insertNetworkImage', url: previewedUrl }); closeNetworkDialog();
+            }
+        });
         document.getElementById('scrollSyncCheckbox').addEventListener('change', event => toggleScrollSync(event.target.checked));
         document.getElementById('imageModal').addEventListener('click', closeImageModal);
 
@@ -1875,166 +2027,75 @@ async function insertImageFromFileAndGetMarkdown(
     return { markdown };
 }
 
-// 检查剪贴板是否有图片
-async function checkClipboardHasImage(): Promise<boolean> {
-    if (process.platform !== 'win32') return false;
-    return new Promise((resolve) => {
-        const { execFile } = require('child_process');
-        const script = `
-Add-Type -AssemblyName System.Windows.Forms
-$image = [System.Windows.Forms.Clipboard]::GetImage()
-if ($image -ne $null) { Write-Output 'HAS_IMAGE' } else { Write-Output 'NO_IMAGE' }
-`;
-        execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', script],
-            { encoding: 'utf8' },
-            (error: Error | null, stdout: string) => {
-                resolve(stdout.trim() === 'HAS_IMAGE');
-            }
-        );
-    });
-}
-
-// 智能粘贴：检测剪贴板内容，有图片则保存图片，否则执行默认粘贴
+// Native OS clipboard; one shared implementation for toolbar and smart paste.
 async function smartPaste(editor: vscode.TextEditor) {
-    const hasImage = editor.document.uri.scheme === 'file' && await checkClipboardHasImage();
-    if (hasImage) {
-        await pasteImageFromClipboard(editor);
-    } else {
-        // 执行默认粘贴
-        await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
+    if (editor.document.uri.scheme === 'file' && (process.platform === 'darwin' || process.platform === 'win32')) {
+        try {
+            if (await readClipboardImage()) {
+                const doc = editor.document;
+                const result = await pasteImageAndGetMarkdown(doc);
+                if (result && editor.document === doc && !doc.isClosed) await insertMarkdownAtCursorAndRefreshPreview(editor, doc, result.markdown);
+                return;
+            }
+        } catch (error) {
+            vscode.window.showWarningMessage('无法读取系统图片剪贴板，将执行普通粘贴：' + (error as Error).message);
+        }
     }
+    await vscode.commands.executeCommand('editor.action.clipboardPasteAction');
 }
 
-// 粘贴图片并返回 Markdown 引用（用于 Webview）
 async function pasteImageAndGetMarkdown(document: vscode.TextDocument): Promise<{markdown: string, imagePath: string} | null> {
-    if (process.platform !== 'win32' || document.uri.scheme !== 'file') {
-        vscode.window.showWarningMessage('当前仅支持在 Windows 已保存的文档中粘贴剪贴板图片');
+    if ((process.platform !== 'darwin' && process.platform !== 'win32') || document.uri.scheme !== 'file') {
+        vscode.window.showWarningMessage('请在 Windows 或 macOS 的本地已保存 Markdown 文件中粘贴图片');
         return null;
     }
+    let imagePath: string | undefined;
     try {
-        const docDir = path.dirname(document.uri.fsPath);
-        const imagesDir = path.join(docDir, 'images');
-
+        const imagesDir = path.join(path.dirname(document.uri.fsPath), 'images');
         ensureImageDirectory(imagesDir);
-
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const imageName = `image-${timestamp}-${randomBytes(8).toString('hex')}.png`;
-        const imagePath = path.join(imagesDir, imageName);
-
-        const { execFile } = require('child_process');
-        
-        const script = `
-Add-Type -AssemblyName System.Windows.Forms
-$image = [System.Windows.Forms.Clipboard]::GetImage()
-if ($image -ne $null) {
-    $image.Save('${imagePath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
-    Write-Output 'SUCCESS'
-} else {
-    Write-Output 'NO_IMAGE'
-}
-`;
-        
-        const result = await new Promise<string>((resolve, reject) => {
-            execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 
-                { encoding: 'utf8' },
-                (error: Error | null, stdout: string, stderr: string) => {
-                    if (error) {
-                        reject(new Error(stderr || error.message));
-                        return;
-                    }
-                    resolve(stdout.trim());
-                }
-            );
-        });
-
-        if (result === 'NO_IMAGE') {
-            vscode.window.showWarningMessage('剪贴板中没有图片');
+        const imageName = 'image-' + new Date().toISOString().replace(/[:.]/g, '-') + '-' + randomBytes(8).toString('hex') + '.png';
+        const candidate = path.join(imagesDir, imageName);
+        if (fs.existsSync(candidate)) throw new Error('图片文件名冲突');
+        imagePath = candidate;
+        if (!await readClipboardImage(imagePath)) {
+            vscode.window.showWarningMessage('剪贴板中没有 PNG 或 TIFF 图片');
             return null;
         }
-
-        if (result === 'SUCCESS') {
-            const relativePath = `images/${imageName}`;
-            const imageMarkdown = `![image](${relativePath})`;
-            vscode.window.showInformationMessage(`图片已保存到 ${relativePath}`);
-            return { markdown: imageMarkdown, imagePath: imagePath };
-        }
-
-        return null;
+        if (!isPngFile(imagePath)) throw new Error('剪贴板未返回有效 PNG 图片（最大 50 MB）');
+        const relativePath = 'images/' + imageName;
+        vscode.window.showInformationMessage('图片已保存到 ' + relativePath);
+        return { markdown: '![image](' + relativePath + ')', imagePath };
     } catch (error) {
-        vscode.window.showErrorMessage(`粘贴图片失败: ${(error as Error).message}`);
+        if (imagePath) { try { fs.unlinkSync(imagePath); } catch {} }
+        vscode.window.showErrorMessage('粘贴图片失败: ' + (error as Error).message);
         return null;
     }
 }
 
-async function pasteImageFromClipboard(editor: vscode.TextEditor) {
-    try {
-        const document = editor.document;
-        const docDir = path.dirname(document.uri.fsPath);
-        const imagesDir = path.join(docDir, 'images');
-
-        // 确保 images 目录存在
-        ensureImageDirectory(imagesDir);
-
-        // 生成唯一的文件名
-        const timestamp = new Date().toISOString().replace(/[:.]/g, '-');
-        const imageName = `image-${timestamp}-${randomBytes(8).toString('hex')}.png`;
-        const imagePath = path.join(imagesDir, imageName);
-
-        // 使用 PowerShell 从剪贴板获取图片并保存
-        const { execFile } = require('child_process');
-        
-        const script = `
-Add-Type -AssemblyName System.Windows.Forms
-$image = [System.Windows.Forms.Clipboard]::GetImage()
-if ($image -ne $null) {
-    $image.Save('${imagePath.replace(/'/g, "''")}', [System.Drawing.Imaging.ImageFormat]::Png)
-    Write-Output 'SUCCESS'
-} else {
-    Write-Output 'NO_IMAGE'
-}
-`;
-        
-        await new Promise<void>((resolve, reject) => {
-            execFile('powershell', ['-NoProfile', '-NonInteractive', '-Command', script], 
-                { encoding: 'utf8' },
-                (error: Error | null, stdout: string, stderr: string) => {
-                    if (error) {
-                        reject(new Error(stderr || error.message));
-                        return;
-                    }
-                    if (stdout.trim() === 'NO_IMAGE') {
-                        vscode.window.showWarningMessage('剪贴板中没有图片');
-                        reject(new Error('No image in clipboard'));
-                        return;
-                    }
-                    if (stdout.trim() === 'SUCCESS') {
-                        resolve();
-                    } else {
-                        reject(new Error(stderr || 'Unknown error'));
-                    }
-                }
-            );
+async function applySelectionFormat(editor: vscode.TextEditor, format: string): Promise<void> {
+    const doc = editor.document, selection = editor.selection, text = doc.getText(selection);
+    if (!text.trim() || /[\r\n]/.test(text)) {
+        vscode.window.showInformationMessage('请先在 Markdown 编辑器中选中一行内的文字');
+        return;
+    }
+    let replacement: string | undefined;
+    if (format === 'link') {
+        const version = doc.version;
+        const url = await vscode.window.showInputBox({
+            title: '插入链接', prompt: '输入 HTTPS、HTTP 或 mailto 链接',
+            validateInput: value => safeExternalUrl(value.trim()) ? undefined : '请输入有效链接'
         });
-
-        // 插入 Markdown 图片引用
-        const relativePath = `images/${imageName}`;
-        const imageMarkdown = `![image](${relativePath})`;
-        
-        await editor.edit(editBuilder => {
-            editBuilder.insert(editor.selection.active, imageMarkdown);
-        });
-
-        vscode.window.showInformationMessage(`图片已保存到 ${relativePath}`);
-
-        // 刷新预览
-        if (currentPanel) {
-            updatePreview(document, currentPanel);
-        }
-
-    } catch (error) {
-        if ((error as Error).message !== 'No image in clipboard') {
-            vscode.window.showErrorMessage(`粘贴图片失败: ${(error as Error).message}`);
-        }
+        if (!url || doc.isClosed || doc.version !== version || currentDocument !== doc || currentEditor !== editor) return;
+        const safe = safeExternalUrl(url.trim());
+        if (safe && !/[\[\]]/.test(text)) replacement = '[' + text + '](<' + safe.replace(/</g, '%3C').replace(/>/g, '%3E') + '>)';
+    } else {
+        replacement = formatSelectedText(text, format);
+    }
+    if (replacement === undefined) return;
+    const start = doc.offsetAt(selection.start);
+    if (await editor.edit(builder => builder.replace(selection, replacement!))) {
+        editor.selection = new vscode.Selection(doc.positionAt(start), doc.positionAt(start + replacement.length));
+        if (currentPanel && doc === currentDocument) updatePreview(doc, currentPanel);
     }
 }
 

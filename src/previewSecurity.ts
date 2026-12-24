@@ -39,7 +39,7 @@ export function resolveLocalImage(ref: string, docDir: string, roots: string[]):
 
 export function renderInline(text: string, imageUri: (src: string) => string | undefined, depth = 0): string {
     if (depth > 8) return escapeHtml(text);
-    const token = /(`[^`]+`)|(!?\[([^\]]*)\]\(\s*(<[^>]*>|[^)]*?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\))|(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_|==[^=]+==)|(<mark>[^<]*<\/mark>|<span style="color:\s*red;?">[^<]*<\/span>)/gi;
+    const token = /(`[^`]+`)|(!?\[([^\]]*)\]\(\s*(<[^>]*>|[^)]*?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\))|(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_|==[^=]+==|~~[^~]+~~)|(<red>[^<]*<\/red>|<mark>[^<]*<\/mark>|<span style="color:\s*red;?">[^<]*<\/span>)/gi;
     let result = '', last = 0;
     for (const m of text.matchAll(token)) {
         result += escapeHtml(text.slice(last, m.index));
@@ -59,11 +59,12 @@ export function renderInline(text: string, imageUri: (src: string) => string | u
         } else if (m[5]) {
             const bold = full.startsWith('**') || full.startsWith('__');
             const mark = full.startsWith('==');
-            const n = bold || mark ? 2 : 1;
-            const tag = bold ? 'strong' : mark ? 'mark' : 'em';
+            const strike = full.startsWith('~~');
+            const n = bold || mark || strike ? 2 : 1;
+            const tag = bold ? 'strong' : mark ? 'mark' : strike ? 's' : 'em';
             result += '<' + tag + '>' + renderInline(full.slice(n, -n), imageUri, depth + 1) + '</' + tag + '>';
         } else if (/^<mark>/i.test(full)) result += '<mark>' + escapeHtml(full.slice(6, -7)) + '</mark>';
-        else result += '<span style="color:red">' + escapeHtml(full.slice(full.indexOf('>') + 1, -7)) + '</span>';
+        else result += '<span class="md-red">' + escapeHtml(full.slice(full.indexOf('>') + 1, full.lastIndexOf('<'))) + '</span>';
         last = (m.index || 0) + full.length;
     }
     return result + escapeHtml(text.slice(last));
@@ -78,6 +79,25 @@ export function validPreviewMessage(message: unknown, lineCount: number): boolea
         case 'setScrollSync': return typeof m.enabled === 'boolean';
         case 'setScrollSyncSource': return m.source === 'editor' || m.source === 'preview';
         case 'insertImageAtCursor': case 'insertImageFromFileAtCursor': return true;
+        case 'formatSelection': return typeof m.format === 'string' && ['bold', 'italic', 'strike', 'red', 'mark', 'link'].includes(m.format);
+        case 'insertNetworkImage': return typeof m.url === 'string' && m.url.length <= 4096 && !!safeExternalUrl(m.url, true);
         default: return false;
     }
+}
+
+export function markdownImageUrl(value: string): string | undefined {
+    const url = safeExternalUrl(value, true);
+    return url ? '![image](<' + url.replace(/</g, '%3C').replace(/>/g, '%3E') + '>)' : undefined;
+}
+
+export function formatSelectedText(text: string, format: string): string | undefined {
+    const wrappers: Record<string, [string, string]> = {
+        bold: ['**', '**'], italic: ['*', '*'], strike: ['~~', '~~'], red: ['<red>', '</red>'], mark: ['==', '==']
+    };
+    if (!Object.prototype.hasOwnProperty.call(wrappers, format) || !text.trim()) return undefined;
+    const [start, end] = wrappers[format];
+    // Preserve list/table boundaries: refuse multiline text in the small toolbar.
+    if (/[\r\n]/.test(text)) return undefined;
+    return text.startsWith(start) && text.endsWith(end) && text.length > start.length + end.length
+        ? text.slice(start.length, -end.length) : start + text + end;
 }
