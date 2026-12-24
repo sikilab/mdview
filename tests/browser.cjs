@@ -212,7 +212,7 @@ const server=http.createServer((req,res)=>{
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='scrollToLine'&&m.line===0)));
     // Reproduce a long PRD with lists, a table in 3.3, and a diagram in 3.4.
     const scrollLines=['# Long PRD', ...Array.from({length:35},(_,i)=>'Paragraph '+i),
-      '### 3.3 Exception paths', '| Case | Trigger | Result |', '| --- | --- | --- |',
+      '', '### 3.3 Exception paths', '| Case | Trigger | Result |', '| --- | --- | --- |',
       ...Array.from({length:25},(_,i)=>'| Exception '+i+' | Trigger '+i+' | Result '+i+' |'),
       '### 3.4 Return flow', '```mermaid', 'flowchart TD', ' A-->B', ' B-->C', '```',
       ...Array.from({length:45},(_,i)=>'- List item '+i), '> quoted text', '---', ...Array.from({length:30},(_,i)=>'End '+i)];
@@ -231,6 +231,21 @@ const server=http.createServer((req,res)=>{
     const top=()=>page.locator('#preview').evaluate(e=>e.scrollTop);
     await post({command:'updatePreviewContent',html:scrollParsed.html,toc:scrollParsed.toc,initialLine:row});
     await seen(row,'tr');
+    const activeBlock=page.locator('#preview .md-cursor-active');
+    const waitActive=async(line,tag)=>page.waitForFunction(({line,tag})=>{
+      const items=document.querySelectorAll('#preview .md-cursor-active');
+      return items.length===1&&items[0].tagName.toLowerCase()===tag&&Number(items[0].dataset.line)===line;
+    },{line,tag});
+    await waitActive(row,'tr');
+    const rowBackground=()=>activeBlock.locator('td').first().evaluate(el=>getComputedStyle(el).backgroundColor);
+    const lightHighlight=await rowBackground();
+    assert.notEqual(lightHighlight,'rgba(0, 0, 0, 0)');
+    assert.equal(await activeBlock.locator('td').count(),3);
+    for(const cell of await activeBlock.locator('td').all()) assert.equal(await cell.evaluate(el=>getComputedStyle(el).backgroundColor),lightHighlight);
+    assert.notEqual(await page.locator('#preview tr[data-line="'+(row+1)+'"] td').first().evaluate(el=>getComputedStyle(el).backgroundColor),lightHighlight);
+    await page.evaluate(()=>document.body.className='vscode-dark');
+    assert.notEqual(await rowBackground(),lightHighlight);
+    await page.evaluate(()=>document.body.className='vscode-light');
     await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===1);
     await seen(row,'tr');
     // Simulate a large asynchronous image/layout expansion above the anchored row.
@@ -240,6 +255,7 @@ const server=http.createServer((req,res)=>{
     await seen(row,'tr');
     await post({command:'syncScroll',mode:'top',line:heading});
     await seen(heading,'h3');
+    await waitActive(row,'tr'); // Wheel sync must not move the highlight away from cursor.
     const afterHeading=await top();
     await post({command:'syncScroll',mode:'cursor',line:row});
     await seen(row,'tr');
@@ -250,8 +266,19 @@ const server=http.createServer((req,res)=>{
     assert.equal(await top(),alreadyVisible,'cursor inside viewport must not jump');
     await post({command:'syncScroll',mode:'cursor',line:block+3});
     await seen(block,'.mermaid-block');
+    await waitActive(block,'div');
     await post({command:'syncScroll',mode:'cursor',line:list});
     await seen(list,'li');
+    await waitActive(list,'li');
+    // Highlight follows the actual rendered paragraph, not just the current section.
+    await post({command:'syncScroll',mode:'cursor',line:12});
+    await waitActive(12,'p');
+    await post({command:'syncScroll',mode:'cursor',line:scrollLines.indexOf('')});
+    await page.waitForFunction(()=>!document.querySelector('#preview .md-cursor-active'));
+    // An incremental refresh uses the current host cursor line instead of stale markup.
+    await post({command:'updatePreviewContent',html:scrollParsed.html,toc:scrollParsed.toc,cursorLine:row});
+    await waitActive(row,'tr');
+    await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===1);
     // Consecutive top-line events must place exact (nested) table rows at the viewport top.
     for(let l=row-6;l<=row+6;l++){
       await post({command:'syncScroll',mode:'top',line:l});
@@ -281,9 +308,12 @@ const server=http.createServer((req,res)=>{
     await post({command:'syncScroll',mode:'cursor',line:0});
     await page.waitForTimeout(100);
     assert.equal(await top(),disabledTop);
+    await waitActive(0,'h1');
     await page.locator('#scrollSyncCheckbox').check();
     await post({command:'syncScroll',mode:'cursor',line:0});
     await seen(0,'h1');
+    await waitActive(0,'h1');
+    console.log('PASS: persistent cursor highlight, exact table row, dark/light, refresh, scroll-disabled mode');
     console.log('PASS: cursor/table/list anchors, code range, continuous scrolling, ownership, no echo, sync toggle');
     assert.deepEqual(errors,[]);
     console.log('PASS: Chromium real DOM, strict Mermaid flowchart + sequence diagram, blocked directive, injection, TOC, toolbar, viewer resize and zoom');

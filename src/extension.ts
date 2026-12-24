@@ -31,9 +31,11 @@ function cancelVisibleSync() {
 }
 
 function syncEditorCursor(editor: vscode.TextEditor) {
-    cancelVisibleSync();
-    lastCursorSyncAt = Date.now();
-    setActiveScrollSyncSource('editor');
+    if (scrollSyncEnabled) {
+        cancelVisibleSync();
+        lastCursorSyncAt = Date.now();
+        setActiveScrollSyncSource('editor');
+    }
     currentPanel?.webview.postMessage({ command: 'syncScroll', line: editor.selection.active.line, mode: 'cursor' });
 }
 let contextExtensionUri: vscode.Uri;
@@ -114,7 +116,7 @@ export function activate(context: vscode.ExtensionContext) {
     // Cursor moves and scrolling are distinct: a click/selection must reveal its
     // actual source line, even when the editor's visible range did not change.
     const onSelectionChange = vscode.window.onDidChangeTextEditorSelection(e => {
-        if (!currentPanel || !scrollSyncEnabled || e.textEditor !== currentEditor || e.textEditor.document !== currentDocument) return;
+        if (!currentPanel || e.textEditor !== currentEditor || e.textEditor.document !== currentDocument) return;
         if (activeScrollSyncSource === 'preview' && e.kind === undefined && vscode.window.activeTextEditor !== currentEditor) return;
         if (isSyncingEditorFromPreview && e.kind !== vscode.TextEditorSelectionChangeKind.Mouse && e.kind !== vscode.TextEditorSelectionChangeKind.Keyboard) return;
         if (e.kind === vscode.TextEditorSelectionChangeKind.Mouse || e.kind === vscode.TextEditorSelectionChangeKind.Keyboard) clearEditorSyncLock();
@@ -341,7 +343,7 @@ function updatePreview(document: vscode.TextDocument, panel: vscode.WebviewPanel
 function updatePreviewWithContent(content: string, document: vscode.TextDocument, panel: vscode.WebviewPanel, initialLine?: number) {
     const { html, toc, imageTargets } = parseMarkdown(content, document, panel.webview);
     previewImageSnapshot = { document, version: document.version, targets: imageTargets };
-    const docDir = path.dirname(document.uri.fsPath);
+    const cursorLine = currentEditor?.document === document ? currentEditor.selection.active.line : null;
     
     if (isFirstLoad) {
         // 首次加载，设置完整 HTML
@@ -353,7 +355,8 @@ function updatePreviewWithContent(content: string, document: vscode.TextDocument
             command: 'updatePreviewContent', 
             html: html,
             toc: toc,
-            initialLine
+            initialLine,
+            cursorLine
         });
     }
 }
@@ -1037,9 +1040,33 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         .heading:hover {
             color: var(--vscode-textLink-foreground);
         }
-        .highlight {
-            background: var(--vscode-editor-findMatchHighlightBackground);
-            animation: fadeOut 2s forwards;
+        /* Cursor location is a preview-only visual cue, independent of text formatting. */
+        #preview {
+            --md-cursor-bg: rgba(117, 165, 255, .16);
+            --md-cursor-edge: #87b4ff;
+            --md-cursor-outline: rgba(135, 180, 255, .48);
+        }
+        body.vscode-light #preview, body.vscode-high-contrast-light #preview {
+            --md-cursor-bg: rgba(22, 51, 187, .09);
+            --md-cursor-edge: #3155ce;
+            --md-cursor-outline: rgba(49, 85, 206, .42);
+        }
+        body.vscode-high-contrast #preview, body.vscode-high-contrast-light #preview {
+            --md-cursor-outline: var(--vscode-focusBorder, #569cd6);
+            --md-cursor-edge: var(--vscode-focusBorder, #569cd6);
+        }
+        #preview .md-cursor-active:not(tr) {
+            background-color: var(--md-cursor-bg);
+            outline: 1px solid var(--md-cursor-outline);
+            box-shadow: -3px 0 0 var(--md-cursor-edge);
+            outline-offset: 0;
+        }
+        #preview tr.md-cursor-active > th, #preview tr.md-cursor-active > td {
+            background-color: var(--md-cursor-bg);
+            box-shadow: inset 0 1px 0 var(--md-cursor-outline), inset 0 -1px 0 var(--md-cursor-outline);
+        }
+        #preview tr.md-cursor-active > :first-child {
+            box-shadow: inset 3px 0 0 var(--md-cursor-edge), inset 0 1px 0 var(--md-cursor-outline), inset 0 -1px 0 var(--md-cursor-outline);
         }
         /* 滚动同步复选框样式 */
         .sync-checkbox-wrapper {
@@ -1056,10 +1083,6 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             height: 14px;
             cursor: pointer;
             accent-color: var(--vscode-button-background);
-        }
-        @keyframes fadeOut {
-            from { background: var(--vscode-editor-findMatchHighlightBackground); }
-            to { background: transparent; }
         }
         .no-toc {
             color: var(--vscode-descriptionForeground);
@@ -1169,6 +1192,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         let isSyncingPreviewFromEditor = false;
         let previewSyncUnlockTimer = undefined;
         let requestedAnchor = null;
+        let cursorHighlightLine = null;
         let lastEditorSyncedLine = -1;
         let activeScrollSyncSource = 'editor';
         let scrollSyncTimeout;
@@ -1837,11 +1861,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             requestedAnchor = null;
             setScrollSyncSource('editor');
             syncScrollToLine(line, 'top');
-            const element = findSourceElement(line);
-            if (element) {
-                element.classList.add('highlight');
-                setTimeout(() => element.classList.remove('highlight'), 1000);
-            }
+            setCursorHighlight(line);
             vscode.postMessage({ command: 'scrollToLine', line: line });
         }
 
@@ -1889,6 +1909,8 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         window.addEventListener('message', event => {
             const message = event.data;
             if (message.command === 'syncScroll') {
+                // A manual scroll changes the viewport, not the actual cursor.
+                if (message.mode === 'cursor' && Number.isInteger(message.line)) setCursorHighlight(message.line);
                 if (scrollSyncEnabled && Number.isInteger(message.line)) {
                     setScrollSyncSource('editor');
                     requestedAnchor = { line: message.line, mode: message.mode === 'cursor' ? 'cursor' : 'top' };
@@ -1934,6 +1956,9 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 initImageClickHandlers();
                 initializeMermaidBlocks();
                 observePreviewLayout();
+                if ('cursorLine' in message) setCursorHighlight(message.cursorLine);
+                else if (Number.isInteger(message.initialLine)) setCursorHighlight(message.initialLine);
+                else setCursorHighlight(cursorHighlightLine);
                 if (Number.isInteger(message.initialLine)) {
                     setScrollSyncSource('editor');
                     requestedAnchor = scrollSyncEnabled ? { line: message.initialLine, mode: 'cursor' } : null;
@@ -1994,16 +2019,25 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             return previewDiv.querySelectorAll('[data-line]');
         }
 
-        function findSourceElement(line) {
+        function findSourceElement(line, exact = false) {
             let previous = null;
             for (const el of sourceElements()) {
                 const start = Number(el.dataset.line);
                 const end = el.dataset.lineEnd === undefined ? start : Number(el.dataset.lineEnd);
                 if (line >= start && line <= end) return el;
-                if (start > line) return previous || el;
+                if (start > line) return exact ? null : previous || el;
                 previous = el;
             }
-            return previous;
+            return exact ? null : previous;
+        }
+
+        function setCursorHighlight(line) {
+            cursorHighlightLine = Number.isInteger(line) && line >= 0 ? line : null;
+            const next = cursorHighlightLine === null ? null : findSourceElement(cursorHighlightLine, true);
+            const old = previewDiv.querySelector('.md-cursor-active');
+            if (old === next) return;
+            if (old) old.classList.remove('md-cursor-active');
+            if (next) next.classList.add('md-cursor-active');
         }
 
         function syncScrollToLine(line, mode) {
@@ -2046,6 +2080,7 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             for (const child of previewDiv.children) layoutObserver.observe(child);
         }
         observePreviewLayout();
+        setCursorHighlight(${JSON.stringify(initialLine ?? null)});
         if (scrollSyncEnabled && ${JSON.stringify(initialLine ?? null)} !== null) {
             requestedAnchor = { line: ${JSON.stringify(initialLine ?? null)}, mode: 'cursor' };
             scheduleAnchorCorrection();

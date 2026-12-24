@@ -37,7 +37,12 @@ const moves=()=>messages.filter(m=>m.command==='syncScroll');
  editor.selection.active.line=90;selection({textEditor:editor,kind:1});
  assert.deepEqual(moves().at(-1),{command:'syncScroll',line:90,mode:'cursor'});
  await inbound({command:'setScrollSync',enabled:false});editor.selection.active.line=100;selection({textEditor:editor,kind:2});
- assert.equal(moves().at(-1).line,90);
+ assert.deepEqual(moves().at(-1),{command:'syncScroll',line:100,mode:'cursor'});
+ // With scrolling disabled, cursor messages still support highlighting without scrolling.
+ const disabledCount=moves().length;
+ visible({textEditor:editor,visibleRanges:[{start:{line:70}}]});await sleep(50);
+ assert.equal(moves().length,disabledCount);
  await inbound({command:'setScrollSync',enabled:true});assert.equal(moves().at(-1).line,100);
+ changed({document:doc});assert.equal(messages.filter(m=>m.command==='updatePreviewContent').at(-1).cursorLine,100);
  console.log('PASS: mocked extension host selection, throttling, feedback prevention, same-editor focus, toggle');
 })().catch(e=>{console.error(e);process.exitCode=1;});

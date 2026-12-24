@@ -1,5 +1,11 @@
 # 更新日志 / Change Log
 
+## 0.0.16 local acceptance test (not released)
+
+- Persistent, theme-aware preview highlighting for the actual cursor's paragraph, heading, list item, table row, or code/diagram block.
+- Highlight survives preview refresh, clears on blank source lines, and remains independent of the scroll-sync checkbox. No Markdown edits or layout changes.
+- Browser and mock-host regression checks for cursor highlight, exact row targeting, theme changes and disabled scroll sync.
+
 ## 0.0.15 local acceptance test (not released)
 
 - Reveal the actual editor selection in the preview, without jumping when already visible.
