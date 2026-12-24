@@ -84,3 +84,19 @@ test('macOS and Windows clipboard command arguments are separate from the script
     assert.equal(isPngFile(file),false);
   } finally {fs.rmSync(temp,{recursive:true,force:true});}
 });
+
+test('seven allowed colors, legacy span, repaint, and reset remain safe', () => {
+  const {formatSelectedText}=require('../out/previewSecurity');
+  for(const color of ['red','orange','yellow','green','blue','purple','gray']) {
+    const markup='<'+color+'>中文</'+color+'>';
+    assert.equal(renderInline(markup,()=>''),'<span class="md-'+color+'">中文</span>');
+    assert.equal(renderInline('<span style="color:'+color+'">中文字</span>',()=>''),'<span class="md-'+color+'">中文字</span>');
+    assert.equal(formatSelectedText('中文',color),markup);
+    assert.equal(formatSelectedText(markup,'clearColor'),'中文');
+    assert.equal(validPreviewMessage({command:'formatSelection',format:color},1),true);
+  }
+  assert.equal(formatSelectedText('<red>状态</red>','blue'),'<blue>状态</blue>');
+  assert.ok(renderInline('<blue>不匹配</red>',()=> '').includes('&lt;blue&gt;'));
+  assert.ok(renderInline('<span style="color:blue; background:url(x)">test</span>',()=> '').includes('&lt;span'));
+  assert.equal(validPreviewMessage({command:'formatSelection',format:'pink'},1),false);
+});

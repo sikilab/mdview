@@ -417,7 +417,7 @@ function parseMarkdown(content: string, document: vscode.TextDocument, webview: 
             if (text) {
                 // 目录只显示1-4级标题
                 if (level <= 4) {
-                    toc.push({ level, text: text.replace(/<\/?(?:red|mark)>/gi, ''), line: i });
+                    toc.push({ level, text: text.replace(/<\/?(?:red|orange|yellow|green|blue|purple|gray|mark)>/gi, ''), line: i });
                 }
                 html += `<h${level} id="line-${i}" class="heading" data-line="${i}">${parseInlineMarkdown(text, docDir, webview, roots)}</h${level}>\n`;
                 continue;
@@ -676,9 +676,19 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
         }
         .format-group { display: flex; gap: 3px; align-items: center; }
         .toolbar .format-group button { min-width: 29px; padding: 5px 7px; }
-        .md-red, .toolbar .format-red { color: #b91c1c; font-weight: 500; }
-        body:not(.vscode-light):not(.vscode-high-contrast-light) .md-red,
-        body:not(.vscode-light):not(.vscode-high-contrast-light) .toolbar .format-red { color: #fca5a5; }
+        body { --md-red: #fca5a5; --md-orange: #fdba74; --md-yellow: #fde047; --md-green: #86efac; --md-blue: #93c5fd; --md-purple: #d8b4fe; --md-gray: #cbd5e1; }
+        body.vscode-light, body.vscode-high-contrast-light { --md-red: #b91c1c; --md-orange: #c2410c; --md-yellow: #854d0e; --md-green: #15803d; --md-blue: #1d4ed8; --md-purple: #7e22ce; --md-gray: #475569; }
+        .md-red { color: var(--md-red); }
+        .md-orange { color: var(--md-orange); }
+        .md-yellow { color: var(--md-yellow); }
+        .md-green { color: var(--md-green); }
+        .md-blue { color: var(--md-blue); }
+        .md-purple { color: var(--md-purple); }
+        .md-gray { color: var(--md-gray); }
+        .color-menu summary { white-space: nowrap; }
+        .color-menu-items { min-width: 132px !important; }
+        .color-menu-items button { display: flex; align-items: center; gap: 8px; }
+        .color-swatch { display: inline-block; width: 13px; height: 13px; border-radius: 3px; background: currentColor; border: 1px solid currentColor; }
         .preview-content mark { background: #fef08a; color: #713f12; border-radius: 2px; padding: 0 2px; }
         .image-menu { position: relative; }
         .image-menu summary { padding: 6px 10px; border: 1px solid var(--vscode-panel-border); border-radius: 4px; cursor: pointer; font-size: 12px; }
@@ -1009,7 +1019,19 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
                 <button type="button" data-format="bold" title="加粗（在编辑器中选中文本）"><strong>B</strong></button>
                 <button type="button" data-format="italic" title="斜体"><i>I</i></button>
                 <button type="button" data-format="strike" title="删除线"><s>S</s></button>
-                <button type="button" data-format="red" class="format-red" title="标红">A</button>
+                <details class="image-menu color-menu" id="colorMenu">
+                    <summary title="文字颜色（先选中文本）">文字颜色</summary>
+                    <div class="image-menu-items color-menu-items">
+                        <button type="button" data-format="red"><span class="color-swatch md-red"></span>红色</button>
+                        <button type="button" data-format="orange"><span class="color-swatch md-orange"></span>橙色</button>
+                        <button type="button" data-format="yellow"><span class="color-swatch md-yellow"></span>黄色</button>
+                        <button type="button" data-format="green"><span class="color-swatch md-green"></span>绿色</button>
+                        <button type="button" data-format="blue"><span class="color-swatch md-blue"></span>蓝色</button>
+                        <button type="button" data-format="purple"><span class="color-swatch md-purple"></span>紫色</button>
+                        <button type="button" data-format="gray"><span class="color-swatch md-gray"></span>灰色</button>
+                        <button type="button" data-format="clearColor">恢复默认颜色</button>
+                    </div>
+                </details>
                 <button type="button" data-format="mark" title="高亮">荧光</button>
                 <button type="button" data-format="link" title="插入链接">链接</button>
             </div>
@@ -1576,10 +1598,18 @@ function getWebviewContent(html: string, toc: TocItem[], webview: vscode.Webview
             if (item) scrollToLine(Number(item.dataset.line));
         });
         const imageMenu = document.getElementById('imageMenu');
-        document.querySelectorAll('[data-format]').forEach(button => button.addEventListener('click', () => vscode.postMessage({ command: 'formatSelection', format: button.dataset.format })));
+        const colorMenu = document.getElementById('colorMenu');
+        document.querySelectorAll('[data-format]').forEach(button => button.addEventListener('click', () => {
+            colorMenu.open = false;
+            vscode.postMessage({ command: 'formatSelection', format: button.dataset.format });
+        }));
         document.getElementById('insertImageBtn').addEventListener('click', () => { imageMenu.open = false; insertImage(); });
         document.getElementById('insertImageFromFileBtn').addEventListener('click', () => { imageMenu.open = false; insertImageFromFile(); });
-        document.addEventListener('click', event => { if (!imageMenu.contains(event.target)) imageMenu.open = false; });
+        document.addEventListener('click', event => {
+            if (!imageMenu.contains(event.target)) imageMenu.open = false;
+            if (!colorMenu.contains(event.target)) colorMenu.open = false;
+        });
+        colorMenu.addEventListener('keydown', event => { if (event.key === 'Escape') colorMenu.open = false; });
         const networkDialog = document.getElementById('networkImageDialog');
         const networkInput = document.getElementById('networkImageUrl');
         const networkPreview = document.getElementById('networkImagePreview');

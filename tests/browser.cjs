@@ -16,7 +16,7 @@ mod.require = name => name==='vscode' ? vscode : requireOriginal(name);
 mod._compile(fs.readFileSync(filename,'utf8')+'\nmodule.exports._test={parseMarkdown,getWebviewContent};',filename);
 const {parseMarkdown,getWebviewContent}=mod.exports._test;
 const markdown = [
-'# 测试标题','## 二级目录','**bold** [safe](https://example.com) <red>需要复核</red> ==重要== ~~删除~~',
+'# 测试标题','## 二级目录','**bold** [safe](https://example.com) <red>需要复核</red> <blue>蓝色信息</blue> <green>绿色完成</green> <orange>橙色提醒</orange> <yellow>黄色提示</yellow> <purple>紫色说明</purple> <gray>灰色备注</gray> ==重要== ~~删除~~',
 '<scr'+'ipt>window.pwned=1</scr'+'ipt>', '[bad](command:test)', '![bad](javascript:alert(1))',
 '```mermaid','flowchart TD',' A[企业任务设置] --> B[生成或更新属期任务]',' B --> C{是否需要创建任务}',' C -->|需要| D[创建待交接任务]',' C -->|不需要| E[不创建任务]',' D --> F{申报结果}',' F -->|异常| G[申报异常]',' F -->|正常| H[申报待确认]',' H --> I{扣款结果}',' I -->|正常| J[已完成]',' I -->|异常| K[扣款异常]','```',
 '```mermaid','sequenceDiagram',' participant Alice as 产品经理',' participant Bob as 业务系统',' Alice->>Bob: 发起申报',' Bob-->>Alice: 确认结果',' Note over Alice,Bob: 核对申报信息','```',
@@ -70,6 +70,9 @@ const server=http.createServer((req,res)=>{
       });
     }
     const dark=await chartColors(); console.log('dark',dark);
+    const colors=['red','orange','yellow','green','blue','purple','gray'];
+    const darkColors=await page.evaluate(cs=>cs.map(c=>getComputedStyle(document.querySelector('#preview .md-'+c)).color),colors);
+    assert.equal(new Set(darkColors).size,7);
     assert.equal(dark.bg,'rgb(23, 33, 47)');
     assert.ok(dark.width>180 && dark.height>100);
     await page.setViewportSize({width:1150,height:1300});
@@ -77,6 +80,9 @@ const server=http.createServer((req,res)=>{
     await page.evaluate(()=>document.body.className='vscode-light');
     await page.waitForFunction(()=>document.querySelectorAll('.mermaid-render-target svg').length===2);
     const light=await chartColors(); console.log('light',light);
+    const lightColors=await page.evaluate(cs=>cs.map(c=>getComputedStyle(document.querySelector('#preview .md-'+c)).color),colors);
+    assert.equal(new Set(lightColors).size,7);
+    for(let i=0;i<colors.length;i++) assert.notEqual(lightColors[i],darkColors[i]);
     assert.equal(light.bg,'rgb(255, 255, 255)');
     assert.notEqual(light.shape,dark.shape);
     assert.notEqual(light.label,dark.label);
@@ -92,8 +98,17 @@ const server=http.createServer((req,res)=>{
     await page.locator('.toc-toggle').first().click();
     await page.locator('.toc-text').last().click();
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='scrollToLine')));
-    assert.equal(await page.locator('.md-red').first().innerText(),'需要复核');
-    await page.locator('[data-format="red"]').click();
+    assert.equal(await page.locator('#preview .md-red').first().innerText(),'需要复核');
+    for (const color of ['red','orange','yellow','green','blue','purple','gray']) {
+      await page.locator('#colorMenu summary').click();
+      await page.locator('[data-format="'+color+'"]').click();
+      assert.ok(await page.evaluate(c=>window.messages.some(m=>m.command==='formatSelection'&&m.format===c),color));
+      assert.ok(await page.locator('#preview .md-'+color).count());
+    }
+    await page.locator('#colorMenu summary').click();
+    await page.locator('[data-format="clearColor"]').click();
+    assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='formatSelection'&&m.format==='clearColor')));
+
     assert.ok(await page.evaluate(()=>window.messages.some(m=>m.command==='formatSelection'&&m.format==='red')));
     await page.locator('#imageMenu summary').click();
     await page.locator('#insertImageBtn').click();

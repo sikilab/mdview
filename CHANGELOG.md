@@ -1,5 +1,11 @@
 # 更新日志 / Change Log
 
+## 0.0.13 local acceptance test (not released)
+
+- Seven safe text colors (red, orange, yellow, green, blue, purple, gray) with light/dark contrast.
+- Unified color menu, switching and restoring default color; preserves legacy red tags.
+- No arbitrary CSS or new dependencies.
+
 ## 0.0.12 local acceptance test (not released)
 
 - Support for `<red>…</red>`, strike, and selection formatting buttons.
