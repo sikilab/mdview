@@ -1,5 +1,13 @@
 # 更新日志 / Change Log
 
+## PR #1 security test (not released)
+
+- Retains the original fengweiyu commit and Mermaid 10.9.8 compatibility target.
+- Rebuilds Mermaid's ES module graph with audited DOMPurify and KaTeX; keeps JS-only loading.
+- Escapes raw Markdown HTML, restricts image paths and link schemes, applies a Webview CSP and validates host messages.
+- Restricts custom Mermaid initialization/configuration directives and arbitrary HTML. This test build is not a release.
+
+
 MD View 的所有重要变更都会记录在此文件中。
 
 All notable changes to MD View are documented in this file.

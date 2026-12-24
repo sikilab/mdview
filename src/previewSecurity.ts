@@ -1,0 +1,83 @@
+import * as fs from 'fs';
+import * as path from 'path';
+
+export function escapeHtml(text: string): string {
+    return text.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;').replace(/'/g, '&#039;');
+}
+
+export function safeExternalUrl(value: string, image = false): string | undefined {
+    if (/[\u0000-\u0020\u007f\\]/.test(value)) return undefined;
+    try {
+        const url = new URL(value);
+        if (url.username || url.password) return undefined;
+        if (url.protocol === 'https:' || (!image && (url.protocol === 'http:' || url.protocol === 'mailto:'))) return url.href;
+    } catch { /* not an allowed absolute URL */ }
+    return undefined;
+}
+
+function within(root: string, target: string): boolean {
+    const rel = path.relative(root, target);
+    return !path.isAbsolute(rel) && rel !== '..' && !rel.startsWith('..' + path.sep);
+}
+
+export function resolveLocalImage(ref: string, docDir: string, roots: string[]): string | undefined {
+    if (!roots.length || !docDir) return undefined;
+    try {
+        const decoded = decodeURIComponent(ref.split(/[?#]/)[0]);
+        if (!decoded || /[\u0000-\u001f\u007f]/.test(decoded) || /^[\\/]{2}|^[a-z]:|:|^[\\]/i.test(decoded)) return undefined;
+        // A single leading slash remains document-relative for compatibility.
+        const target = path.resolve(docDir, decoded.replace(/^\//, '').replace(/\\/g, '/'));
+        if (!/\.(png|jpe?g|gif|webp|bmp|svg|ico|avif)$/i.test(target)) return undefined;
+        const allowed = roots.filter(root => within(path.resolve(root), target));
+        if (!allowed.length) return undefined;
+        const real = fs.realpathSync(target);
+        if (!allowed.some(root => within(fs.realpathSync(root), real)) || !fs.statSync(real).isFile()) return undefined;
+        return real;
+    } catch { return undefined; }
+}
+
+export function renderInline(text: string, imageUri: (src: string) => string | undefined, depth = 0): string {
+    if (depth > 8) return escapeHtml(text);
+    const token = /(`[^`]+`)|(!?\[([^\]]*)\]\(\s*(<[^>]*>|[^)]*?)(?:\s+(?:"[^"]*"|'[^']*'))?\s*\))|(\*\*[^*]+\*\*|__[^_]+__|\*[^*]+\*|_[^_]+_|==[^=]+==)|(<mark>[^<]*<\/mark>|<span style="color:\s*red;?">[^<]*<\/span>)/gi;
+    let result = '', last = 0;
+    for (const m of text.matchAll(token)) {
+        result += escapeHtml(text.slice(last, m.index));
+        const full = m[0];
+        if (m[1]) result += '<code>' + escapeHtml(full.slice(1, -1)) + '</code>';
+        else if (m[2]) {
+            const label = escapeHtml(m[3]);
+            const ref = m[4].trim().replace(/^<(.*)>$/, '$1');
+            if (full.startsWith('!')) {
+                const uri = imageUri(ref);
+                result += uri ? '<img src="' + escapeHtml(uri) + '" alt="' + label + '" referrerpolicy="no-referrer" style="max-width:100%;">'
+                    : '<span class="img-missing">图片未找到或不允许: ' + escapeHtml(ref) + '</span>';
+            } else {
+                const url = safeExternalUrl(ref);
+                result += url ? '<a href="' + escapeHtml(url) + '" rel="noopener noreferrer">' + label + '</a>' : label;
+            }
+        } else if (m[5]) {
+            const bold = full.startsWith('**') || full.startsWith('__');
+            const mark = full.startsWith('==');
+            const n = bold || mark ? 2 : 1;
+            const tag = bold ? 'strong' : mark ? 'mark' : 'em';
+            result += '<' + tag + '>' + renderInline(full.slice(n, -n), imageUri, depth + 1) + '</' + tag + '>';
+        } else if (/^<mark>/i.test(full)) result += '<mark>' + escapeHtml(full.slice(6, -7)) + '</mark>';
+        else result += '<span style="color:red">' + escapeHtml(full.slice(full.indexOf('>') + 1, -7)) + '</span>';
+        last = (m.index || 0) + full.length;
+    }
+    return result + escapeHtml(text.slice(last));
+}
+
+export function validPreviewMessage(message: unknown, lineCount: number): boolean {
+    if (!message || typeof message !== 'object') return false;
+    const m = message as Record<string, unknown>;
+    switch (m.command) {
+        case 'scrollToLine': case 'scrollEditorToLine':
+            return typeof m.line === 'number' && Number.isInteger(m.line) && m.line >= 0 && m.line < lineCount;
+        case 'setScrollSync': return typeof m.enabled === 'boolean';
+        case 'setScrollSyncSource': return m.source === 'editor' || m.source === 'preview';
+        case 'insertImageAtCursor': case 'insertImageFromFileAtCursor': return true;
+        default: return false;
+    }
+}

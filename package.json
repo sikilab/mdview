@@ -72,12 +72,15 @@
 		]
 	},
 	"scripts": {
-		"vscode:prepublish": "npm run compile",
+		"vscode:prepublish": "npm run compile && npm run bundle",
 		"compile": "tsc -p ./",
 		"watch": "tsc -watch -p ./",
 		"pretest": "npm run compile && npm run lint",
 		"lint": "eslint src",
-		"test": "vscode-test"
+		"test": "vscode-test",
+		"bundle": "node scripts/bundle-mermaid.js",
+		"test:security": "node --test tests/security.test.cjs",
+		"test:browser": "node tests/browser.cjs"
 	},
 	"devDependencies": {
 		"@types/mocha": "^10.0.10",
@@ -85,17 +88,22 @@
 		"@types/vscode": "^1.70.0",
 		"@vscode/test-cli": "^0.0.12",
 		"@vscode/test-electron": "^2.5.2",
+		"esbuild": "0.28.2",
 		"eslint": "^9.39.2",
 		"typescript": "^5.9.3",
 		"typescript-eslint": "^8.52.0"
 	},
 	"dependencies": {
-		"mermaid": "^10.9.8"
+		"dompurify": "3.5.2",
+		"mermaid": "10.9.8"
 	},
 	"__metadata": {
 		"id": "47689a8f-fd5e-480e-b429-f6023f31f543",
 		"publisherDisplayName": "sikilab",
 		"publisherId": "7b8b6445-5005-42b6-9480-a7267a6ec1ed",
 		"isPreReleaseVersion": false
+	},
+	"overrides": {
+		"katex": "0.19.1"
 	}
 }
